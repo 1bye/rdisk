@@ -1,0 +1,154 @@
+//! Newline-delimited JSON agent for macOS and Linux. Diagnostics stay on stderr.
+
+use rdisk_model::{Request, Response};
+use rdisk_scan::Cancellation;
+use std::{
+    env,
+    io::{self, BufRead, Read, Write},
+    path::PathBuf,
+    sync::{Arc, Mutex, mpsc},
+};
+
+fn main() {
+    if let Err(error) = run() {
+        eprintln!("rdisk-agent: {error}");
+        std::process::exit(1);
+    }
+}
+
+fn run() -> Result<(), Box<dyn std::error::Error>> {
+    let mut home = env::var_os("HOME")
+        .map(PathBuf::from)
+        .ok_or("HOME is unset")?;
+    let mut state = None;
+    let mut trash = None;
+    let mut args = env::args_os().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.to_str() {
+            Some("--serve") => {}
+            Some("--home") => home = args.next().ok_or("--home requires a path")?.into(),
+            Some("--state") => {
+                state = Some(PathBuf::from(args.next().ok_or("--state requires a path")?))
+            }
+            Some("--trash") => {
+                trash = Some(PathBuf::from(args.next().ok_or("--trash requires a path")?))
+            }
+            Some("--version") => {
+                println!(
+                    "rdisk-agent {} protocol {}",
+                    env!("CARGO_PKG_VERSION"),
+                    rdisk_model::PROTOCOL_VERSION
+                );
+                return Ok(());
+            }
+            _ => return Err(format!("unknown argument: {}", arg.to_string_lossy()).into()),
+        }
+    }
+    let state = state.unwrap_or_else(|| home.join(".local/state/rdisk"));
+    let trash = trash.unwrap_or_else(|| {
+        if cfg!(target_os = "macos") {
+            home.join(".Trash")
+        } else {
+            home.join(".local/share/Trash/files")
+        }
+    });
+    let mut session = rdisk_agent::Session::new(home.clone(), state.clone(), trash)?;
+    session.configure(
+        Some(state.join("scan.json")),
+        env::var_os("CARGO_TARGET_DIR").map(PathBuf::from),
+        env::var_os("HOME")
+            .and_then(|path| std::fs::canonicalize(path).ok())
+            .filter(|actual| Some(actual) == std::fs::canonicalize(&home).ok().as_ref())
+            .map(|_| env::temp_dir()),
+    );
+    if env::var_os("HOME").and_then(|path| std::fs::canonicalize(path).ok())
+        == std::fs::canonicalize(&home).ok()
+    {
+        session.enable_tool_probes();
+    }
+    let current = Arc::new(Mutex::new(Cancellation::default()));
+    let reader_current = Arc::clone(&current);
+    let (sender, receiver) = mpsc::sync_channel(8);
+    let reader = std::thread::spawn(move || {
+        let mut input = io::stdin().lock();
+        loop {
+            // Bound untrusted wire frames before allocation.
+            let mut line = String::new();
+            let read = input.by_ref().take(1_048_577).read_line(&mut line);
+            match read {
+                Ok(0) => break,
+                Ok(_) if line.len() > 1_048_576 => {
+                    let _ = sender.send(Err("request exceeds 1 MiB".to_owned()));
+                    break;
+                }
+                Ok(_) => {
+                    let request = serde_json::from_str::<Request>(&line).map_err(|e| e.to_string());
+                    let token = if matches!(request, Ok(Request::Scan { .. })) {
+                        let token = Cancellation::default();
+                        if let Ok(mut current) = reader_current.lock() {
+                            *current = token.clone();
+                        }
+                        token
+                    } else {
+                        reader_current
+                            .lock()
+                            .map(|token| token.clone())
+                            .unwrap_or_default()
+                    };
+                    if matches!(request, Ok(Request::Cancel))
+                        && let Ok(token) = reader_current.lock()
+                    {
+                        token.cancel();
+                    }
+                    if sender
+                        .send(request.map(|request| (request, token)))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                Err(error) => {
+                    let _ = sender.send(Err(error.to_string()));
+                    break;
+                }
+            }
+        }
+        if let Ok(token) = reader_current.lock() {
+            token.cancel();
+        }
+    });
+    let output = Mutex::new(io::stdout());
+    let write_error = Mutex::new(None);
+    let emit = |response: Response| {
+        let result = (|| -> io::Result<()> {
+            let mut output = output
+                .lock()
+                .map_err(|_| io::Error::other("stdout poisoned"))?;
+            serde_json::to_writer(&mut *output, &response)?;
+            output.write_all(b"\n")?;
+            output.flush()
+        })();
+        if let Err(error) = result
+            && let Ok(mut slot) = write_error.lock()
+        {
+            *slot = Some(error);
+        }
+    };
+    for request in receiver {
+        match request {
+            Ok((request, token)) => {
+                session.handle(request, &token, emit);
+            }
+            Err(error) => emit(Response::Error(error)),
+        }
+        if let Some(error) = write_error
+            .lock()
+            .map_err(|_| "stdout state poisoned")?
+            .take()
+        {
+            return Err(error.into());
+        }
+    }
+    reader.join().map_err(|_| "stdin reader panicked")?;
+    Ok(())
+}

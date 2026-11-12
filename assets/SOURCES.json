@@ -1,0 +1,31 @@
+{
+  "kubai": {
+    "package": "kubai-icons-static",
+    "version": "0.7.0",
+    "source": "https://registry.npmjs.org/kubai-icons-static/-/kubai-icons-static-0.7.0.tgz",
+    "license": "icons/LICENSE"
+  },
+  "geist": {
+    "source": "https://github.com/vercel/geist-font",
+    "license": "fonts/OFL.txt"
+  },
+  "sha256": {
+    "fonts/Geist.ttf": "85a1c6b18a6b0a06dfe9fd4f6d6a5d4979f74ec861eaef4bc7868b5492b8a117",
+    "fonts/GeistMedium.ttf": "3a3b36f0d0b981f4857f7f00eeef4a5ee123605575d362ab31ee7c19e3d11f2f",
+    "fonts/GeistMono.ttf": "5a0de4b3d54ab272f76a1d8c84b7fb24c67bbec6591d5300e61c7bc10094b6c8",
+    "fonts/OFL.txt": "021caa749f89fecd7c2e40a50499de29e84d2bc19251659b47d499c2fbfffc17",
+    "icon.svg": "789c85bb15b0b5055a2d2912847b9387dd9c513861fbf27aa41b74d5ca15c50a",
+    "icons/LICENSE": "4aeaf0b30c6141ae681812b6816c57a450a42d67706e3f55d6723740d0151757",
+    "icons/chevron-right.svg": "c557439c8a860c0fb1d6d965d74a084a098edab97a78870e7da121b4aef322ae",
+    "icons/cube.svg": "0de3e7dfc8e727b45514578c27fed46b9e10d52202335c022a95b86f3ddcf0fb",
+    "icons/download.svg": "3b7658ac7ecab06f8193a1fd185b18ba084f2b86343f0920db69605b32a9e879",
+    "icons/file-code.svg": "36f5cbfe2e4feedd4eb1b63d8e2b2d86887c39adc50da9de21d1d40b07bd9dc1",
+    "icons/file.svg": "d3b8147ba5507687078b67bae8ee2e20db320d07ce7bed567fe645b83c2bf309",
+    "icons/hard-drive.svg": "1a67f3ddfc5bcedfa261ca59746fd8e994e991d5abd6ead83070c89abcf41aaa",
+    "icons/hourglass.svg": "d23745d49b75ef31ed9ab3e9a11aa7aa94eee3b80d954848c4467ee61faa59b5",
+    "icons/laptop.svg": "2ef76e323705b9687b21980e9ce70ad550c10e2a58b131343896107117642570",
+    "icons/layers.svg": "a45b94ee8849d2ca6e42b290e7091f8ae6712008cf21e0aecc967eae9eb1859d",
+    "icons/server.svg": "4967be97a2ffea6e318b3720b06720e952d5557e6a59da282f991a41b027eeeb",
+    "icons/sparkles.svg": "4058b49e8b508ff31c5f74569a5339cef2013cf869ab463db617efea9e501ce5"
+  }
+}

@@ -1,0 +1,18 @@
+[package]
+name = "rdisk-remote"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+rdisk-model = { path = "../rdisk-model" }
+serde_json = { workspace = true }
+rustix = { version = "1", features = ["fs"] }
+
+[dev-dependencies]
+tempfile = "3"

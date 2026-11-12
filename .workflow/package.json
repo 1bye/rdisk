@@ -1,0 +1,23 @@
+{
+  "name": "personal-agent-workflow",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "bun test scripts",
+    "test:rust": "bun run scripts/verify-rust.ts",
+    "check-types": "tsc --noEmit",
+    "lint": "oxlint scripts",
+    "lint:fix": "oxlint scripts --fix",
+    "test:spacing": "python3 rust/spacing/tests/test_spacing.py -v"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "2.5.3",
+    "@shadcn/lint": "0.2.0",
+    "@stylistic/eslint-plugin": "5.10.0",
+    "@types/bun": "1.3.5",
+    "oxlint": "1.85.0",
+    "tailwindcss": "4.3.3",
+    "typescript": "6.0.3",
+    "ultracite": "7.9.4"
+  }
+}

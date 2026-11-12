@@ -1,0 +1,20 @@
+[package]
+name = "rdisk-agent"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+rdisk-model = { path = "../rdisk-model" }
+rdisk-scan = { path = "../rdisk-scan" }
+rdisk-clean = { path = "../rdisk-clean" }
+rdisk-volumes = { path = "../rdisk-volumes" }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3"

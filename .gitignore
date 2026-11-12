@@ -1,0 +1,13 @@
+target/
+node_modules/
+dist/
+.vite/
+.DS_Store
+.env
+.env.*
+
+assets/agents/*/rdisk-agent
+
+.*.rake-lock
+
+crates/rdisk/.bundle-assets/

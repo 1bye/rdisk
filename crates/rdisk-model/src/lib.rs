@@ -1,0 +1,401 @@
+//! Portable disk-cleaning contracts shared by the desktop app and SSH agent.
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use std::{collections::BTreeSet, fmt, path::PathBuf};
+
+/// A count of bytes, using decimal units when displayed.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(transparent)]
+pub struct Bytes(pub u64);
+
+impl fmt::Display for Bytes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (scale, unit) = if self.0 >= 1_000_000_000 {
+            (1_000_000_000., "GB")
+        } else if self.0 >= 1_000_000 {
+            (1_000_000., "MB")
+        } else if self.0 >= 1_000 {
+            (1_000., "KB")
+        } else {
+            (1., "B")
+        };
+        write!(f, "{:.1} {unit}", self.0 as f64 / scale)
+    }
+}
+
+/// The host owning a set of mounted volumes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Machine {
+    /// Stable local name or SSH configuration alias.
+    pub id: String,
+    /// Human-readable sidebar heading.
+    pub name: String,
+    /// An SSH destination; absence means this machine.
+    pub ssh: Option<String>,
+}
+
+/// Storage medium, including devices whose rotation status is unavailable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub enum VolumeKind {
+    /// Solid-state media.
+    Ssd,
+    /// Rotating media.
+    Hdd,
+    /// A remotely mounted filesystem.
+    Network,
+    /// The OS did not identify the medium.
+    Unknown,
+}
+
+/// An owned snapshot of one mounted filesystem.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Volume {
+    /// Mount path; unique within its machine.
+    pub mount: PathBuf,
+    /// Display name reported by the operating system.
+    pub name: String,
+    /// Storage medium.
+    pub kind: VolumeKind,
+    /// Total filesystem capacity.
+    pub capacity: Bytes,
+    /// Space available to this user.
+    pub free: Bytes,
+    /// Whether the device can be removed.
+    pub removable: bool,
+    /// Whether the device is attached externally.
+    pub external: bool,
+}
+
+/// Exclusive ownership categories, in cell-bar order.
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+)]
+pub enum Category {
+    /// Rebuildable project and toolchain output.
+    Developer,
+    /// Downloaded dependencies and package-manager caches.
+    PackageCaches,
+    /// AI tool diagnostics, history and models.
+    AgentSessions,
+    /// Recreated application caches.
+    AppCaches,
+    /// Application logs and crash reports.
+    Logs,
+    /// Installers, downloads and backups needing review.
+    Installers,
+    /// Old temporary files and Trash contents.
+    TemporaryFiles,
+}
+
+impl Category {
+    /// Fixed visual order; every item belongs to exactly one entry.
+    pub const ALL: [Self; 7] = [
+        Self::Developer,
+        Self::PackageCaches,
+        Self::AgentSessions,
+        Self::AppCaches,
+        Self::Logs,
+        Self::Installers,
+        Self::TemporaryFiles,
+    ];
+
+    /// Short display label.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Developer => "Developer",
+            Self::PackageCaches => "Package caches",
+            Self::AgentSessions => "Agent sessions",
+            Self::AppCaches => "App caches",
+            Self::Logs => "Logs",
+            Self::Installers => "Installers",
+            Self::TemporaryFiles => "Temporary files",
+        }
+    }
+
+    /// Light-theme category color, encoded as RGB.
+    pub fn color(self) -> u32 {
+        match self {
+            Self::Developer => 0x7C5CFA,
+            Self::PackageCaches => 0xFF6B3D,
+            Self::AgentSessions => 0x12B886,
+            Self::AppCaches => 0x3B82F6,
+            Self::Logs => 0xF5B700,
+            Self::Installers => 0xF0509A,
+            Self::TemporaryFiles => 0x22B8CF,
+        }
+    }
+
+    /// Vendored Kubai asset basename.
+    pub fn icon(self) -> &'static str {
+        match self {
+            Self::Developer => "file-code",
+            Self::PackageCaches => "cube",
+            Self::AgentSessions => "sparkles",
+            Self::AppCaches => "layers",
+            Self::Logs => "file",
+            Self::Installers => "download",
+            Self::TemporaryFiles => "hourglass",
+        }
+    }
+}
+
+/// Recovery effort; history and user data always require explicit review.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub enum Tier {
+    /// Recreated automatically.
+    Safe,
+    /// Requires a build or download.
+    Rebuild,
+    /// May contain irreplaceable user data.
+    Review,
+}
+
+/// Closed set of permitted tool-owned cleanup operations. Never arbitrary shell code.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub enum Tool {
+    /// uv's supported cache cleanup.
+    Uv,
+    /// Prune unreferenced pnpm store entries.
+    Pnpm,
+    /// Unused Docker objects, excluding volumes.
+    Docker,
+    /// Simulators whose runtime is unavailable.
+    Simulators(String),
+    /// One explicitly identified rustup toolchain.
+    Rustup(String),
+    /// Remove a clean, merged worktree through Git.
+    Worktree,
+}
+
+/// An action selected by the rule catalog.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub enum CleanAction {
+    /// Move the matched path to the user's Trash.
+    Trash,
+    /// Run the tool's supported cleaner; this operation cannot be undone.
+    Tool(Tool),
+}
+
+/// Identity pinned during scan and checked again before moving a path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Identity {
+    /// Unix device number.
+    pub device: u64,
+    /// Unix inode number.
+    pub inode: u64,
+    /// Last-change timestamp in nanoseconds.
+    pub changed_ns: i128,
+}
+
+/// A single matched subtree or file, never an overlapping parent/child pair.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Item {
+    /// Stable, lossless identifier within the scan.
+    pub id: String,
+    /// Catalog rule responsible for this item.
+    pub rule: String,
+    /// Exact absolute path affected by cleaning.
+    pub path: PathBuf,
+    /// Project or application name.
+    pub name: String,
+    /// Exclusive category ownership.
+    pub category: Category,
+    /// Recovery risk.
+    pub tier: Tier,
+    /// Allocated unique bytes whose links are entirely inside this match.
+    pub bytes: Bytes,
+    /// Latest source/commit activity, as Unix seconds. None means unknown.
+    pub activity: Option<u64>,
+    /// Whether the rule's age requirement is satisfied.
+    pub stale: bool,
+    /// How the user can recreate the affected data.
+    pub regenerate: String,
+    /// Catalog-authorized operation.
+    pub action: CleanAction,
+    /// Filesystem identity recorded by the scanner.
+    pub identity: Identity,
+}
+
+impl Item {
+    /// Review items are never selected by automatic cleaning.
+    pub fn preselected(&self) -> bool {
+        self.tier == Tier::Safe || (self.tier == Tier::Rebuild && self.stale)
+    }
+}
+
+/// Selected item identifiers. Selection is independent of expanded UI rows.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Selection(pub BTreeSet<String>);
+
+impl Selection {
+    /// Starts a selection using the catalog's conservative defaults.
+    pub fn automatic(items: &[Item]) -> Self {
+        Self(
+            items
+                .iter()
+                .filter(|i| i.preselected())
+                .map(|i| i.id.clone())
+                .collect(),
+        )
+    }
+
+    /// Total estimated reclaimable bytes for existing selected items.
+    pub fn bytes(&self, items: &[Item]) -> Bytes {
+        Bytes(
+            items
+                .iter()
+                .filter(|i| self.0.contains(&i.id))
+                .fold(0u64, |n, i| n.saturating_add(i.bytes.0)),
+        )
+    }
+}
+
+/// An immutable server-issued plan; execution accepts its identifier, never caller paths.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CleanPlan {
+    /// Unpredictable, single-use approval token.
+    pub id: String,
+    /// Canonical scan boundary.
+    pub root: PathBuf,
+    /// Exact items approved at planning time.
+    pub items: Vec<Item>,
+    /// Estimated unique bytes; moving to Trash retains disk usage until emptied.
+    pub bytes: Bytes,
+}
+
+/// A skipped item and an actionable reason.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Skipped {
+    /// Path that was left untouched.
+    pub path: PathBuf,
+    /// Why the operation was rejected or failed.
+    pub reason: String,
+}
+
+/// Outcome of a clean operation, preserving truthful Trash semantics.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CleanReport {
+    /// True when this report describes Undo rather than a clean operation.
+    pub restored: bool,
+    /// Estimated bytes moved to Trash; not yet freed from the volume.
+    pub trashed: Bytes,
+    /// Net available-space increase observed while tool cleaners ran.
+    pub freed: Bytes,
+    /// Paths successfully handled.
+    pub completed: Vec<PathBuf>,
+    /// Items left in place, including in-use paths.
+    pub skipped: Vec<Skipped>,
+    /// Whether at least one Trash entry is journalled for Undo.
+    pub undo_available: bool,
+}
+
+/// Streaming scan protocol. A completed scan replaces any cached snapshot.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "event", content = "data", rename_all = "snake_case")]
+pub enum ScanEvent {
+    /// A previously persisted, untrusted snapshot for immediate display.
+    Cached(Vec<Item>),
+    /// A new live scan starts; cached entries must be discarded.
+    Started {
+        /// Canonical boundary.
+        root: PathBuf,
+    },
+    /// A rule matched; sizing may still be pending.
+    Found(Item),
+    /// Replaces the complete item after sizing.
+    Sized(Item),
+    /// A readable portion was skipped; scanning continues elsewhere.
+    Warning(Skipped),
+    /// Live scan finished successfully.
+    Finished {
+        /// Elapsed wall time.
+        elapsed_ms: u64,
+        /// Number of matched items.
+        items: usize,
+    },
+    /// Cooperative cancellation completed.
+    Cancelled,
+}
+
+/// Versioned newline-delimited request protocol; one request per JSON line.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(
+    tag = "command",
+    content = "args",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+pub enum Request {
+    /// Negotiate the protocol before sending operations.
+    Hello,
+    /// Enumerate mounted filesystems.
+    Volumes,
+    /// Scan a canonical local root with a configurable age threshold.
+    Scan {
+        /// Scan boundary.
+        root: PathBuf,
+        /// Project inactivity threshold.
+        stale_days: u32,
+    },
+    /// Retrieve current scan results.
+    Results,
+    /// Set selection for known item identifiers.
+    Selection {
+        /// Existing item identifiers.
+        ids: Vec<String>,
+        /// Select or deselect.
+        on: bool,
+    },
+    /// Issue a dry-run plan for the current selection.
+    Plan,
+    /// Execute a previously issued, single-use plan.
+    Clean {
+        /// Token from Plan on this connection.
+        plan_id: String,
+    },
+    /// Restore the last journalled Trash entries.
+    Undo,
+    /// Cancel current scanning.
+    Cancel,
+}
+
+/// Responses stream until Ready or Error terminates an operation.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "response", content = "data", rename_all = "snake_case")]
+pub enum Response {
+    /// Protocol version and binary version.
+    Hello {
+        /// Wire protocol revision.
+        protocol: u32,
+        /// Application release version.
+        version: String,
+        /// Whether a previous clean has recoverable Trash entries.
+        #[serde(default)]
+        undo_available: bool,
+    },
+    /// Scan update.
+    Scan(ScanEvent),
+    /// Volume inventory.
+    Volumes(Vec<Volume>),
+    /// Current complete items.
+    Results(Vec<Item>),
+    /// Dry run, including exact paths and actions.
+    Plan(CleanPlan),
+    /// Completed clean or undo.
+    Clean(CleanReport),
+    /// The exact item currently being cleaned or skipped.
+    Progress {
+        /// Current plan path.
+        path: PathBuf,
+    },
+    /// Human-readable failure; nothing is implicitly retried.
+    Error(String),
+    /// Terminal success marker for one operation.
+    Ready,
+}
+
+/// Current wire protocol revision. Incompatible peers must refuse operations.
+pub const PROTOCOL_VERSION: u32 = 1;

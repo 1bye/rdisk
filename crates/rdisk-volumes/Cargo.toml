@@ -1,0 +1,19 @@
+[package]
+name = "rdisk-volumes"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+rdisk-model = { path = "../rdisk-model" }
+serde = { workspace = true }
+plist = "1"
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"

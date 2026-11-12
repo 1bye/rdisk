@@ -1,0 +1,54 @@
+[package]
+name = "rdisk"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+rdisk-agent = { path = "../rdisk-agent" }
+rdisk-model = { path = "../rdisk-model" }
+rdisk-rules = { path = "../rdisk-rules" }
+rdisk-scan = { path = "../rdisk-scan" }
+rdisk-clean = { path = "../rdisk-clean" }
+rdisk-volumes = { path = "../rdisk-volumes" }
+rdisk-remote = { path = "../rdisk-remote" }
+rdisk-ui = { path = "../rdisk-ui" }
+rake = { workspace = true, features = ["experimental-view"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+futures = { workspace = true }
+blocking = "1.7"
+async-channel = "2"
+
+[dev-dependencies]
+tempfile = "3"
+
+[build-dependencies]
+rake-build = { path = "../../../rake/crates/rake-build" }
+
+[package.metadata.rake.bundle]
+schema_version = 1
+name = "rdisk"
+identifier = "dev.rake.rdisk"
+icon = ".bundle-assets/icon.svg"
+minimum_system_version = "13.0"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSWorkspace", "NSImage"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSData"] }
+
+[[package.metadata.rake.bundle.resources]]
+from = ".bundle-assets/agents"
+to = "agents"
+
+[package.metadata.rake.bundle.macos.privacy]
+NSDownloadsFolderUsageDescription = "rdisk lists downloaded installers for your review before moving selected files to Trash."
+NSDocumentsFolderUsageDescription = "rdisk looks for rebuildable developer project output. Cleaning always requires a reviewed plan."
+NSDesktopFolderUsageDescription = "rdisk looks for rebuildable developer project output on your Desktop."
+NSRemovableVolumesUsageDescription = "rdisk scans the removable disk you select and presents an exact clean plan."
+NSNetworkVolumesUsageDescription = "rdisk scans the mounted network disk you select and presents an exact clean plan."

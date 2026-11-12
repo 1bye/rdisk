@@ -1,0 +1,205 @@
+//! Rake entry point and owned managed-worker bindings.
+
+use crate::{backend::Backend, commands};
+use rake::gpui::Styled;
+use rake::{
+    gpui::{
+        self, AppContext, Bounds, Context, Entity, IntoElement, ParentElement, Render,
+        TitlebarOptions, Window, WindowBounds, WindowOptions, point, px, size,
+    },
+    prelude::*,
+};
+use rdisk_model::Request;
+use rdisk_ui::{DiskView, Intent, Phase};
+use std::{io, path::PathBuf, sync::Arc};
+
+struct Root {
+    view: Entity<DiskView>,
+    backend: Arc<Backend>,
+    runtime: RuntimeContext,
+    work: Option<AsyncAction<(), io::Error>>,
+    _events: gpui::Task<()>,
+    _subscription: gpui::Subscription,
+}
+
+impl Drop for Root {
+    fn drop(&mut self) {
+        self.backend.cancel();
+    }
+}
+
+impl Root {
+    fn intent(&mut self, intent: &Intent, cx: &mut Context<Self>) {
+        if matches!(intent, Intent::Cancel) {
+            self.backend.cancel();
+            return;
+        }
+        if matches!(intent, Intent::DismissPlan) {
+            self.backend.update(|s| s.plan = None);
+            return;
+        }
+        if self.backend.snapshot().busy()
+            || self.work.as_ref().is_some_and(|work| work.is_running(cx))
+        {
+            return;
+        }
+        let backend = Arc::clone(&self.backend);
+        let intent = intent.clone();
+        let executor = cx.background_executor().clone();
+        if matches!(intent, Intent::Clean(_) | Intent::Undo) {
+            backend.update(|s| {
+                s.phase = Phase::Cleaning;
+                s.plan = None;
+            });
+        }
+        self.work = Some(self.runtime.action(cx, async move {
+            executor
+                .spawn(async move {
+                    let host = backend.snapshot().host;
+                    let result = match intent {
+                        Intent::Scan { host, root, name } => backend.scan(host, root, name),
+                        Intent::Select { ids, on } => backend
+                            .request(&host, Request::Selection { ids, on })
+                            .map(|_| ()),
+                        Intent::Plan => backend.request(&host, Request::Plan).map(|_| ()),
+                        Intent::Clean(plan_id) => backend
+                            .request(&host, Request::Clean { plan_id })
+                            .map(|_| ()),
+                        Intent::Undo => backend.request(&host, Request::Undo).map(|_| ()),
+                        Intent::Connect(host) => backend.connect(host),
+                        Intent::AllowDiskAccess => open_disk_access(),
+                        Intent::Cancel | Intent::DismissPlan => Ok(()),
+                    };
+                    if let Err(error) = &result {
+                        backend.update(|s| {
+                            s.phase = Phase::Failed;
+                            s.message = error.to_string();
+                        });
+                    }
+                    result
+                })
+                .await
+        }));
+    }
+}
+
+impl Render for Root {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        gpui::div().size_full().child(self.view.clone())
+    }
+}
+
+fn open_disk_access() -> io::Result<()> {
+    if !cfg!(target_os = "macos") {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Full Disk Access is a macOS setting",
+        ));
+    }
+    let status = std::process::Command::new("/usr/bin/open")
+        .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")
+        .status()?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(io::Error::other("cannot open System Settings"))
+    }
+}
+
+#[rake::app]
+fn app() -> Result<App, Box<dyn std::error::Error>> {
+    let home = std::env::var_os("RDISK_HOME")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from)
+        .ok_or("HOME is unset")?;
+    let (backend, events) = Backend::new(home)?;
+    let shutdown = Arc::clone(&backend);
+    let app = App::new("dev.rake.rdisk")
+        .service(Arc::clone(&backend))?
+        .quit_guard(move |_| {
+            shutdown.shutdown();
+            async { Ok(()) }
+        });
+    Ok(app
+        .commands(commands::register()?)
+        .control(rake::control::ControlConfig::FromEnvironment)
+        .theme(rdisk_ui::Theme::default())
+        .window_options(WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                point(px(100.), px(100.)),
+                size(px(860.), px(560.)),
+            ))),
+            window_min_size: Some(size(px(740.), px(420.))),
+            titlebar: Some(TitlebarOptions {
+                title: Some("rdisk".into()),
+                appears_transparent: true,
+                traffic_light_position: Some(point(px(16.), px(18.))),
+            }),
+            ..Default::default()
+        })
+        .try_root_with(move |runtime, _, cx| {
+            cx.text_system()
+                .add_fonts(vec![
+                    std::borrow::Cow::Borrowed(include_bytes!("../../../assets/fonts/Geist.ttf")),
+                    std::borrow::Cow::Borrowed(include_bytes!(
+                        "../../../assets/fonts/GeistMedium.ttf"
+                    )),
+                    std::borrow::Cow::Borrowed(include_bytes!(
+                        "../../../assets/fonts/GeistMono.ttf"
+                    )),
+                ])
+                .map_err(|e| rake::router::MountError(e.to_string()))?;
+            let backend = Arc::clone(&backend);
+            let events = events.clone();
+            Ok(cx
+                .new(|cx| {
+                    let view = cx.new(|cx| DiskView::new(backend.snapshot(), cx));
+                    let subscription = cx.subscribe(&view, |this: &mut Root, _, intent, cx| {
+                        this.intent(intent, cx)
+                    });
+                    let weak = view.downgrade();
+                    let updates = Arc::clone(&backend);
+                    let mut context = cx.to_async();
+                    // This view-owned subscription must not count as finite work that quit waits for.
+                    let listener = cx.spawn(async move |_, _| {
+                        while events.recv().await.is_ok() {
+                            let snapshot = updates.snapshot();
+                            if weak
+                                .update(&mut context, |view, cx| {
+                                    crate::icons::apply(view, &snapshot);
+                                    view.set_state(snapshot, cx);
+                                })
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    });
+                    let initial = Arc::clone(&backend);
+                    let executor = cx.background_executor().clone();
+                    let work = runtime.action(cx, async move {
+                        executor
+                            .spawn(async move {
+                                let result = initial.initialize();
+                                if let Err(error) = &result {
+                                    initial.update(|s| {
+                                        s.phase = Phase::Failed;
+                                        s.message = error.to_string();
+                                    });
+                                }
+                                result
+                            })
+                            .await
+                    });
+                    Root {
+                        view,
+                        backend,
+                        runtime,
+                        work: Some(work),
+                        _events: listener,
+                        _subscription: subscription,
+                    }
+                })
+                .into())
+        }))
+}
