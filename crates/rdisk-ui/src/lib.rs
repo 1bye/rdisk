@@ -1,6 +1,7 @@
 //! Filesystem-free disk cleaner views: application snapshots in, typed intents out.
 
 mod glyph;
+mod presentation;
 mod theme;
 mod view;
 pub use theme::Theme;

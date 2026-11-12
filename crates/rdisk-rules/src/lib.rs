@@ -3,6 +3,19 @@
 use rdisk_model::{Category, CleanAction, Tier, Tool};
 use std::path::{Path, PathBuf};
 
+/// Concise catalog scope used beside each category heading.
+pub fn category_description(category: Category) -> &'static str {
+    match category {
+        Category::Developer => "Build output, toolchains & worktrees",
+        Category::PackageCaches => "Downloaded dependencies",
+        Category::AgentSessions => "AI history, snapshots & models",
+        Category::AppCaches => "Recreated application data",
+        Category::Logs => "Logs & crash reports",
+        Category::Installers => "Downloads & device backups",
+        Category::TemporaryFiles => "Old temporary files & Trash",
+    }
+}
+
 /// Policy metadata for detectors that require live tool evidence.
 #[derive(Clone, Copy, Debug)]
 pub struct ManagedRule {

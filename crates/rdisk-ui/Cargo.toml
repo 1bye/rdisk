@@ -11,4 +11,5 @@ workspace = true
 
 [dependencies]
 rdisk-model = { path = "../rdisk-model" }
+rdisk-rules = { path = "../rdisk-rules" }
 rake = { workspace = true, features = ["experimental-view"] }
