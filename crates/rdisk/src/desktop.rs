@@ -151,6 +151,10 @@ fn app() -> Result<App, Box<dyn std::error::Error>> {
                 .map_err(|e| rake::router::MountError(e.to_string()))?;
             let backend = Arc::clone(&backend);
             let events = events.clone();
+            let mut lifecycle = runtime
+                .client()
+                .map_err(|error| rake::router::MountError(error.to_string()))?
+                .watch();
             Ok(cx
                 .new(|cx| {
                     let view = cx.new(|cx| DiskView::new(backend.snapshot(), cx));
@@ -162,7 +166,18 @@ fn app() -> Result<App, Box<dyn std::error::Error>> {
                     let mut context = cx.to_async();
                     // This view-owned subscription must not count as finite work that quit waits for.
                     let listener = cx.spawn(async move |_, _| {
-                        while events.recv().await.is_ok() {
+                        use futures::{FutureExt, select_biased};
+                        loop {
+                            select_biased! {
+                                change=lifecycle.next().fuse()=>{
+                                    if change.is_err() {break;}
+                                    if lifecycle.snapshot().quit.phase.is_pending() {
+                                        updates.cancel_scan_on_quit();
+                                    }
+                                    continue;
+                                },
+                                event=events.recv().fuse()=>if event.is_err() {break;},
+                            }
                             let snapshot = updates.snapshot();
                             if weak
                                 .update(&mut context, |view, cx| {

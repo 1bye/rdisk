@@ -127,6 +127,16 @@ impl Backend {
         self.notify.close();
     }
 
+    pub(crate) fn cancel_scan_on_quit(&self) {
+        let scanning = self
+            .state
+            .lock()
+            .is_ok_and(|state| state.phase == Phase::Scanning);
+        if scanning {
+            self.cancel();
+        }
+    }
+
     pub(crate) fn cancel(&self) {
         if let Ok(token) = self.cancellation.lock() {
             token.cancel();
