@@ -56,9 +56,7 @@ fn large_list_only_builds_the_viewport_and_preserves_its_anchor() {
             .expect("fixture fonts");
     });
     let window = cx.open_window(gpui::size(px(860.), px(560.)), |_, cx| {
-        let mut view = DiskView::new(state(5000), cx);
-        view.toggle_category(Category::Developer, cx);
-        view
+        DiskView::new(state(5000), cx)
     });
     draw(&mut cx, window);
     // Settle the post-layout height estimates as a native event loop would.
@@ -104,7 +102,7 @@ fn large_list_only_builds_the_viewport_and_preserves_its_anchor() {
 
     cx.update_window(window.into(), |_, window, cx| {
         window.dispatch_event(
-            gpui::PlatformInput::ScrollWheel(gpui::ScrollWheelEvent {
+            gpui::PlatformInput::Scroll(gpui::ScrollEvent {
                 position,
                 delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-84.))),
                 ..Default::default()

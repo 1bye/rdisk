@@ -1,6 +1,6 @@
 # rdisk
 
-Rust workspace using edition 2024. All crates require Rust 1.95 to match Rake.
+Rust workspace using edition 2024. All crates require Rust 1.98 to match Rake.
 
 - Run `./scripts/check.sh` for formatting, compilation, Clippy, tests, and docs.
 - Run `cargo run` to launch the desktop app. Rake is a path dependency at `../rake`.

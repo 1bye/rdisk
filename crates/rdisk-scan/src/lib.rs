@@ -416,22 +416,7 @@ impl<F: Fn(ScanEvent) + Sync> Scan<'_, F> {
             )
         };
         match age {
-            Staleness::Project => {
-                if let Some(parent) = path.parent() {
-                    let cached = self.activity.lock().ok().map(|mut activities| {
-                        Arc::clone(activities.entry(parent.into()).or_default())
-                    });
-                    activity = cached.and_then(|cached| {
-                        *cached.get_or_init(|| {
-                            project_activity(parent, self.cancellation).ok().flatten()
-                        })
-                    });
-                }
-                stale = activity.is_some_and(|time| {
-                    self.options.now.saturating_sub(time)
-                        >= u64::from(self.options.stale_days) * DAY
-                });
-            }
+            Staleness::Project => {}
             Staleness::Untouched(days) => {
                 let newest =
                     walk::newest_activity(path, self.cancellation, id == "os-temp").ok()?;
@@ -466,9 +451,32 @@ impl<F: Fn(ScanEvent) + Sync> Scan<'_, F> {
         })
     }
 
+    fn update_project_activity(&self, item: &mut Item) {
+        if let Some(parent) = item.path.parent() {
+            let cached = self
+                .activity
+                .lock()
+                .ok()
+                .map(|mut activities| Arc::clone(activities.entry(parent.into()).or_default()));
+            item.activity = cached.and_then(|cached| {
+                *cached.get_or_init(|| project_activity(parent, self.cancellation).ok().flatten())
+            });
+        }
+        item.stale = item.activity.is_some_and(|time| {
+            self.options.now.saturating_sub(time) >= u64::from(self.options.stale_days) * DAY
+        });
+    }
+
     fn size(&self, mut item: Item) {
         if self.cancellation.is_cancelled() {
             return;
+        }
+        if self
+            .rules
+            .iter()
+            .any(|rule| rule.id == item.rule && rule.staleness == Staleness::Project)
+        {
+            self.update_project_activity(&mut item);
         }
         match measure(&item.path, self.cancellation) {
             Ok(bytes) => item.bytes = bytes,

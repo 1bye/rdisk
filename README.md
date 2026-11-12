@@ -7,7 +7,7 @@ cargo run --release
 ./scripts/check.sh
 ```
 
-The Rake checkout must be adjacent at `../rake`. All workspace crates require Rust 1.95 to match Rake. macOS 13+ is the desktop target. The agent builds for macOS and statically linked Linux musl.
+The Rake checkout must be adjacent at `../rake`. All workspace crates require Rust 1.98 to match Rake; `rust-toolchain.toml` selects the matching compiler. macOS 13+ is the desktop target. The agent builds for macOS and statically linked Linux musl.
 
 ## Cleaning
 
@@ -104,9 +104,10 @@ are rasterized to 44×44 PNGs and share a bounded 512-item cache.
 
 Only the last two crates depend on Rake/GPUI. Each milestone is recorded in `.agents/reports/`. The approved handoff is saved in `.agents/plans/rdisk-handoff.md`.
 
-Layout A uses title-row status/actions, a width-fitting cell strip, grouped project
-outputs, and a modal plan sheet. Native fixture captures and remaining fidelity
-differences are recorded in [.agents/reports/07-ui-fidelity.md](.agents/reports/07-ui-fidelity.md).
+Layout A follows the local HTML reference: a compact title/Clean row, a width-fitting
+cell strip, grouped project outputs, and a modal plan sheet. Operation status remains
+visible during scans and cleanup. Native captures and fidelity limits are recorded in
+[.agents/reports/09-exact-layout.md](.agents/reports/09-exact-layout.md).
 After building the bundle and agent, `python3 scripts/ui-fixture.py` launches a
 disposable visual fixture; enter `fixture-host` in its SSH field. Its fake transport
 scales displayed sizes for visual testing and never contacts a network host.

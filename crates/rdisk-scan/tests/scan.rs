@@ -97,6 +97,75 @@ fn streams_exclusive_owners_and_uses_source_age_not_build_age() {
 }
 
 #[test]
+fn announces_project_before_reading_source_activity() {
+    let tree = tempfile::tempdir().expect("fixture");
+    let home = tree.path();
+    let source = home.join("repo/src/main.rs");
+    write(&home.join("repo/Cargo.toml"));
+    write(&home.join("repo/target/debug/output"));
+    write(&source);
+    old(&home.join("repo/Cargo.toml"), 1_000);
+    old(&source, 1_000);
+    let mut options = Options::new(home.into(), home.into());
+    options.now = 1_000 + 31 * DAY;
+    let events = Mutex::new(Vec::new());
+
+    let items = rdisk_scan::scan(&options, &Cancellation::default(), |event| {
+        if let ScanEvent::Found(item) = &event {
+            assert_eq!(item.activity, None, "activity must be pending at discovery");
+            assert_eq!(item.bytes, Bytes(0));
+            assert!(!item.stale && !item.preselected());
+            // A source edit after discovery must be observed by the deferred check.
+            old(&source, options.now);
+        }
+        events.lock().expect("events").push(event);
+    })
+    .expect("scan");
+
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].activity, Some(options.now));
+    assert!(
+        !items[0].preselected(),
+        "active source must keep its output"
+    );
+    let events = events.into_inner().expect("events");
+    let found = events
+        .iter()
+        .position(|e| matches!(e, ScanEvent::Found(_)))
+        .expect("Found");
+    let sized = events
+        .iter()
+        .position(|e| matches!(e, ScanEvent::Sized(_)))
+        .expect("Sized");
+    assert!(found < sized);
+    assert!(matches!(&events[sized], ScanEvent::Sized(item) if item == &items[0]));
+}
+
+#[test]
+fn cancellation_after_project_discovery_discards_the_provisional_match() {
+    let tree = tempfile::tempdir().expect("fixture");
+    write(&tree.path().join("repo/Cargo.toml"));
+    write(&tree.path().join("repo/target/debug/output"));
+    let options = Options::new(tree.path().into(), tree.path().into());
+    let cancellation = Cancellation::default();
+    let events = Mutex::new(Vec::new());
+
+    let items = rdisk_scan::scan(&options, &cancellation, |event| {
+        if matches!(event, ScanEvent::Found(_)) {
+            cancellation.cancel();
+        }
+        events.lock().expect("events").push(event);
+    })
+    .expect("cancelled scan");
+
+    assert!(items.is_empty());
+    let events = events.into_inner().expect("events");
+    assert!(events.iter().any(|e| matches!(e, ScanEvent::Found(_))));
+    assert!(!events.iter().any(|e| matches!(e, ScanEvent::Sized(_))));
+    assert!(matches!(events.last(), Some(ScanEvent::Cancelled)));
+}
+
+#[test]
 fn counts_hardlinks_once_and_excludes_links_retained_outside_a_match() {
     let tree = tempfile::tempdir().expect("fixture");
     let root = tree.path();

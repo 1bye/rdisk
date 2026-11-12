@@ -122,10 +122,17 @@ pub(crate) fn project_rows<'a>(items: &[&'a Item]) -> Vec<ItemRow<'a>> {
             .or_default()
             .push(item);
     }
-    groups
+    let mut rows: Vec<_> = groups
         .into_values()
         .map(|items| ItemRow { items })
-        .collect()
+        .collect();
+    rows.sort_by(|a, b| {
+        b.bytes()
+            .0
+            .cmp(&a.bytes().0)
+            .then_with(|| a.items[0].name.cmp(&b.items[0].name))
+    });
+    rows
 }
 
 pub(crate) fn age_note(item: &Item, now: u64) -> String {
@@ -154,20 +161,44 @@ pub(crate) fn age_note(item: &Item, now: u64) -> String {
     format!("{} {age}", if item.stale { "Stale" } else { "Active" })
 }
 
+/// Design labels use GB for the summary and TB for large volume capacities.
+pub(crate) fn space_label(bytes: Bytes) -> String {
+    if bytes.0 >= 1_000_000_000_000 {
+        let amount = format!("{:.1}", bytes.0 as f64 / 1_000_000_000_000.);
+        format!("{} TB", amount.trim_end_matches(".0"))
+    } else if (10_000_000..1_000_000_000).contains(&bytes.0) {
+        format!("{:.2} GB", bytes.0 as f64 / 1_000_000_000.)
+    } else if bytes.0 >= 1_000_000_000 {
+        let tenths = bytes.0.saturating_add(50_000_000) / 100_000_000;
+        format!("{}.{:01} GB", tenths / 10, tenths % 10)
+    } else {
+        bytes.to_string()
+    }
+}
+
+/// Rounded visual cells; exact byte values remain in the item and tooltip.
+pub(crate) fn cell_count(bytes: u64, unit: u64) -> u64 {
+    bytes
+        .saturating_add(unit / 2)
+        .checked_div(unit)
+        .unwrap_or(0)
+        .max(1)
+}
+
 /// Integer GB per cell; category rounding must fit alongside the inter-category gaps.
 pub(crate) fn cell_scale(totals: &[u64], width: f32) -> u64 {
     let groups = totals.iter().filter(|n| **n > 0).count();
     if groups == 0 {
         return 1;
     }
-    let capacity = (((width - 6. * groups.saturating_sub(1) as f32) / 8.)
+    let capacity = (((width - 4. * groups.saturating_sub(1) as f32 + 2.) / 7.)
         .floor()
         .max(groups as f32)) as u64;
     let fits = |gb: u64| {
         totals
             .iter()
             .filter(|n| **n > 0)
-            .map(|n| n.div_ceil(gb.saturating_mul(1_000_000_000)))
+            .map(|n| cell_count(*n, gb.saturating_mul(1_000_000_000)))
             .sum::<u64>()
             <= capacity
     };
@@ -241,15 +272,42 @@ mod tests {
     }
 
     #[test]
+    fn reference_summary_keeps_one_gb_cells_and_readable_sizes() {
+        let totals = [
+            31_400_000_000,
+            22_200_000_000,
+            11_600_000_000,
+            7_480_000_000,
+            3_530_000_000,
+            1_250_000_000,
+            420_000_000,
+        ];
+        assert_eq!(cell_scale(&totals, 612.), 1);
+        assert_eq!(
+            totals
+                .iter()
+                .map(|n| cell_count(*n, 1_000_000_000))
+                .sum::<u64>(),
+            78
+        );
+        assert_eq!(space_label(Bytes(1_250_000_000)), "1.3 GB");
+        assert_eq!(space_label(Bytes(800_000_000)), "0.80 GB");
+        assert_eq!(space_label(Bytes(420_000_000)), "0.42 GB");
+        assert_eq!(space_label(Bytes(2_000_000_000_000)), "2 TB");
+        assert_eq!(space_label(Bytes(1_100_000_000_000)), "1.1 TB");
+        assert_eq!(space_label(Bytes(1024)), "1.0 KB");
+    }
+
+    #[test]
     fn cells_fit_narrow_and_large_volumes_without_losing_categories() {
         let totals = [1_000_000_000_000, 90_000_000_000, 1, 40_000_000_000];
         for width in [300., 612., 1000.] {
             let scale = cell_scale(&totals, width);
             let count: u64 = totals
                 .iter()
-                .map(|n| n.div_ceil(scale * 1_000_000_000))
+                .map(|n| cell_count(*n, scale * 1_000_000_000))
                 .sum();
-            assert!(count as f32 * 8. + 18. <= width, "{count} cells at {width}");
+            assert!(count as f32 * 7. + 10. <= width, "{count} cells at {width}");
             assert!(scale > 1);
         }
         assert_eq!(cell_scale(&[1_000_000_000, 1], 612.), 1);

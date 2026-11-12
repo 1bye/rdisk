@@ -2,12 +2,12 @@
 
 use crate::glyph::{Glyph, glyph};
 use crate::icon_cache::IconCache;
-use crate::presentation::{ContentRow, ItemRow, age_note, cell_scale, content_rows};
+use crate::presentation::{ContentRow, ItemRow, age_note, cell_scale, content_rows, space_label};
 use crate::{Intent, Phase, State, Theme};
 use rake::gpui::{
-    self, AppContext, ColorExt, Context, EventEmitter, FontWeight, Image, ImageFormat,
-    InteractiveElement, IntoElement, ParentElement, Render, SharedString,
-    StatefulInteractiveElement, Styled, Window, px,
+    self, AppContext, Context, EventEmitter, FontWeight, Image, ImageFormat, InteractiveElement,
+    IntoElement, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Window,
+    px,
 };
 use rdisk_model::{Bytes, Category, CleanAction, Tier, VolumeKind};
 use std::{
@@ -73,19 +73,28 @@ impl DiskView {
             ("laptop", include_bytes!("../../../assets/icons/laptop.svg")),
             ("server", include_bytes!("../../../assets/icons/server.svg")),
             (
-                "hard-drive",
-                include_bytes!("../../../assets/icons/hard-drive.svg"),
+                "drive-ssd",
+                include_bytes!("../../../assets/icons/drive-ssd.svg"),
             ),
         ];
+        let assets = assets.into_iter().chain([
+            (
+                "drive-hdd",
+                include_bytes!("../../../assets/icons/drive-hdd.svg").as_slice(),
+            ),
+            (
+                "sidebar",
+                include_bytes!("../../../assets/icons/sidebar.svg").as_slice(),
+            ),
+        ]);
         let mut view = Self {
             state,
-            expanded: BTreeSet::new(),
+            expanded: BTreeSet::from([Category::Developer, Category::AgentSessions]),
             sidebar: true,
             connecting: false,
             host_input: String::new(),
             host_focus: cx.focus_handle(),
             icons: assets
-                .into_iter()
                 .map(|(name, bytes)| {
                     (
                         name,
@@ -219,7 +228,13 @@ impl DiskView {
                         });
                     }
                 }
-                self.item(&ItemRow{items:indices.iter().map(|index|&self.state.items[*index]).collect()},cx)
+                let first = index > 0 && matches!(self.rows[index-1].kind, ContentRow::Category(_));
+                let last = !self.rows.get(index+1).is_some_and(|row| matches!(row.kind, ContentRow::Item(_)));
+                let item = self.item(&ItemRow{items:indices.iter().map(|index|&self.state.items[*index]).collect()},cx);
+                let mut group = gpui::div().bg(rake::theme::current::<Theme>().inset);
+                if first { group = group.pt(px(4.)); }
+                if last { group = group.pb(px(4.)).border_b_1().border_color(rake::theme::current::<Theme>().divider); }
+                group.child(item).into_any_element()
             },
             ContentRow::PreviousUndo=>rake::view! {
                 <div class="flex-row items-center gap-2 mx-4 my-2 p-2 rounded" style={|s|s.bg(rake::theme::current::<Theme>().inset)}>
@@ -268,21 +283,23 @@ impl DiskView {
         id: String,
         category: Category,
         label: String,
-        ids: Vec<String>,
-        selected: usize,
+        selection: (Vec<String>, usize),
+        item: bool,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
+        let (ids, selected) = selection;
         let theme = *rake::theme::current::<Theme>();
         let color = theme.category(category);
         let on = selected != ids.len();
         let mixed = selected > 0 && on;
+        let size = if item { 13. } else { 15. };
         rake::view! {
             <button id={SharedString::from(id)} aria-label={label} disabled={self.state.busy() || self.state.plan.is_some() || ids.is_empty()}
                 role={gpui::accesskit::Role::CheckBox}
-                style={move |s|s.w(px(23.)).h(px(28.)).items_center().justify_center().aria_toggled(if mixed {gpui::accesskit::Toggled::Mixed} else if selected>0 {gpui::accesskit::Toggled::True} else {gpui::accesskit::Toggled::False}).focus_visible(|s|s.border_1().border_color(theme.accent).rounded(px(4.)))}
+                style={move |s| {let s=s.w(px(24.)).h(px(24.)).items_center().aria_toggled(if mixed {gpui::accesskit::Toggled::Mixed} else if selected>0 {gpui::accesskit::Toggled::True} else {gpui::accesskit::Toggled::False}).focus_visible(|s|s.border_1().border_color(theme.accent).rounded(px(4.))); if item {s.justify_center()} else {s.justify_start()}}}
                 on:click={cx.listener(move |_,_,_,cx|cx.emit(Intent::Select {ids:ids.clone(),on}))}>
-                <div style={move |s|s.w(px(15.)).h(px(15.)).rounded(px(3.)).border_1().border_color(if selected>0 {color} else {theme.control_border}).bg(if selected>0 {color} else {theme.surface}).text_color(rake::theme::current::<Theme>().surface).text_size(px(11.)).items_center().justify_center()}>
-                    {if mixed {glyph(Glyph::Dash,12.,theme.surface)} else if selected>0 {glyph(Glyph::Check,12.,theme.surface)} else {gpui::div().into_any_element()}}
+                <div style={move |s|s.w(px(size)).h(px(size)).rounded(px(4.)).border(px(1.5)).border_color(if selected>0 {color} else {theme.control_border}).bg(if selected>0 {color} else {theme.surface}).text_color(theme.surface).items_center().justify_center()}>
+                    {if mixed {glyph(Glyph::Dash,10.,theme.surface)} else if selected>0 {glyph(Glyph::Check,if item {9.} else {10.},theme.surface)} else {gpui::div().into_any_element()}}
                 </div>
             </button>
         }.into_any_element()
@@ -313,51 +330,55 @@ impl DiskView {
                     VolumeKind::Unknown => "DISK",
                 };
                 let color = theme.medium(volume.kind);
+                let drive = if volume.kind == VolumeKind::Hdd {
+                    "drive-hdd"
+                } else {
+                    "drive-ssd"
+                };
                 disks.push(rake::view! {
                     <button id={SharedString::from(format!("disk-{host_id}-{index}"))} aria-label={format!("Scan {}",volume.name)} disabled={self.state.busy() || self.state.plan.is_some()}
-                        style={move |s|s.w_full().flex_col().gap(px(4.)).pt(px(4.)).pr(px(9.)).pb(px(4.)).pl(px(4.)).rounded(px(10.)).border_1().border_color(if selected {theme.card_border} else {theme.sidebar}).bg(if selected {theme.surface} else {theme.sidebar}).aria_selected(selected).shadow(if selected {vec![gpui::BoxShadow {inset:false,color:gpui::rgb_to_hsla(theme.scrim.opacity(0.15)),offset:gpui::point(px(0.),px(1.)),blur_radius:px(2.),spread_radius:px(0.)}]} else {vec![]}).focus_visible(|s|s.border_color(theme.accent))}
+                        style={move |s|s.w_full().flex_row().items_center().gap(px(10.)).pt(px(4.)).pr(px(9.)).pb(px(4.)).pl(px(4.)).rounded(px(10.)).border_1().border_color(if selected {theme.card_border} else {theme.sidebar}).bg(if selected {theme.surface} else {theme.sidebar}).aria_selected(selected).shadow(if selected {vec![gpui::BoxShadow {inset:false,color:gpui::Hsla::from(theme.ink.opacity(0.06)),offset:gpui::point(px(0.),px(1.)),blur_radius:px(2.),spread_radius:px(0.)}]} else {vec![]}).focus_visible(|s|s.border_color(theme.accent))}
                         on:click={cx.listener(move |_,_,_,cx|cx.emit(Intent::Scan {host:host_id.clone(),root:root.clone(),name:name.clone()}))}>
-                        <div class="flex-row items-center gap-2 w-full">
-                        <div class="relative" style={|s|s.w(px(26.)).h(px(34.)).flex_shrink_0().justify_center()}>
-                            {self.icon("hard-drive",26.)}
-                            <span class="absolute" style={move |s|s.bottom(px(0.)).right(px(-2.)).text_size(px(7.)).font_weight(FontWeight::SEMIBOLD).bg(color).text_color(theme.surface).rounded(px(4.)).px(px(3.))}>{medium}</span>
+                        <div class="relative" style={|s|s.w(px(26.)).h(px(26.)).flex_shrink_0()}>
+                            {self.icon(drive,26.)}
+                            <span class="absolute" style={move |s|s.bottom(px(-2.)).right(px(-6.)).h(px(13.)).text_size(px(7.)).line_height(px(10.)).font_weight(FontWeight::SEMIBOLD).bg(color).text_color(theme.surface).border_1().border_color(theme.surface).rounded(px(3.)).px(px(3.))}>{medium}</span>
                         </div>
                         <div class="flex-1 min-w-0" style={|s|s.gap(px(4.))}>
-                            <p ellipsis class="w-full" style={|s|s.text_size(px(13.)).font_weight(FontWeight::MEDIUM)}>{volume.name.clone()}</p>
-                            <div class="w-full" style={|s|s.h(px(4.)).rounded(px(2.)).bg(theme.chip)}>
-                                <div style={move |s|s.h(px(4.)).w(gpui::relative(ratio)).rounded(px(2.)).bg(color)}/>
+                            <p ellipsis style={|s|s.font_weight(FontWeight::MEDIUM)}>{volume.name.clone()}</p>
+                            <div class="flex-row w-full" style={|s|s.h(px(4.)).gap(px(2.))}>
+                                <div style={move |s|s.h_full().flex_grow(ratio.max(0.0001)).flex_basis(px(0.)).rounded(px(2.)).bg(color)}/>
+                                <div style={move |s|s.h_full().flex_grow((1.-ratio).max(0.0001)).flex_basis(px(0.)).rounded(px(2.)).bg(theme.track)}/>
                             </div>
-                        </div>
-                        </div>
-                        <div class="flex-row items-center w-full" style={|s|s.gap(px(3.)).text_size(px(11.)).text_color(theme.muted)}>
-                            <span style={|s|s.font_family("Geist Mono")}>{volume.free.to_string()}</span>
-                            <span>"free of"</span>
-                            <span style={|s|s.font_family("Geist Mono")}>{volume.capacity.to_string()}</span>
+                            <div tooltip={tooltip(format!("{} free of {}",volume.free,volume.capacity))} class="flex-row min-w-0 overflow-hidden" style={|s|s.items_baseline().text_size(px(11.5)).text_color(theme.muted)}>
+                                <p style={|s|s.flex_shrink_0().font_family("Geist Mono").text_size(px(11.)).text_color(theme.secondary)}>{space_label(volume.free)}</p>
+                                <p style={|s|s.flex_shrink_0()}>" free of "</p>
+                                <p style={|s|s.flex_shrink_0().font_family("Geist Mono").text_size(px(11.))}>{space_label(volume.capacity)}</p>
+                            </div>
                         </div>
                     </button>
                 }.into_any_element());
             }
-            let connected = host_id == "local" || !host.volumes.is_empty();
             groups.push(rake::view! {
-                <section id={SharedString::from(format!("host-{}",host.machine.id))} class="gap-2">
-                    <header class="flex-row items-center gap-2" style={|s|s.h(px(28.)).text_size(px(11.5)).text_color(theme.muted)}>
-                        {self.icon(if host.machine.ssh.is_some() {"server"} else {"laptop"},18.)}
-                        <p ellipsis class="flex-1">{host.machine.name.clone()}</p>
-                        <span style={move |s|s.w(px(5.)).h(px(5.)).rounded_full().bg(if connected {theme.success} else {theme.muted})}/>
-                        <span style={|s|s.text_size(px(10.))}>{if host.machine.ssh.is_some() {"SSH"} else {"Local"}}</span>
+                <section id={SharedString::from(format!("host-{}",host.machine.id))} style={|s|s.gap(px(4.))}>
+                    <header class="flex-row items-center" style={|s|s.gap(px(6.)).px(px(16.)).pb(px(2.)).text_size(px(11.5)).text_color(theme.muted)}>
+                        {if host.machine.ssh.is_some() {
+                            gpui::div().w(px(14.)).h(px(14.)).child(gpui::div().m(px(-2.)).child(self.icon("server",18.))).into_any_element()
+                        } else {self.icon("laptop",14.)}}
+                        <p ellipsis class="flex-1 min-w-0" style={|s|s.font_weight(FontWeight::MEDIUM).text_color(theme.secondary)}>{host.machine.name.clone()}</p>
+                        <span>{if host.machine.ssh.is_some() {"SSH"} else {"Local"}}</span>
                     </header>
-                    {gpui::div().flex().flex_col().gap(px(8.)).children(disks)}
+                    {gpui::div().flex().flex_col().gap(px(2.)).px(px(8.)).children(disks)}
                 </section>
             }.into_any_element());
         }
         rake::view! {
             <aside style={|s|s.w(px(216.)).flex_shrink_0().bg(theme.sidebar).border_r_1().border_color(theme.border)}>
-                <header class="flex-row items-center justify-end px-4" style={|s|s.h(px(52.)).flex_shrink_0()}>
-                    <button id="hide-sidebar" aria-label="Hide sidebar" style={|s|s.w(px(24.)).h(px(24.)).rounded(px(4.)).focus_visible(|s|s.border_1().border_color(theme.accent))} on:click={cx.listener(|this,_,_,cx|{this.sidebar=false;cx.notify();})}>{glyph(Glyph::Sidebar,16.,theme.muted)}</button>
+                <header class="flex-row items-center justify-end" style={|s|s.h(px(52.)).pl(px(16.)).pr(px(12.)).flex_shrink_0()}>
+                    <button id="hide-sidebar" aria-label="Hide sidebar" style={|s|s.w(px(28.)).h(px(28.)).rounded(px(6.)).items_center().justify_center().focus_visible(|s|s.border_1().border_color(theme.accent))} on:click={cx.listener(|this,_,_,cx|{this.sidebar=false;cx.notify();})}>{self.icon("sidebar",17.)}</button>
                 </header>
-                <div id="machine-list" class="flex-1 overflow-y-scroll px-4 gap-4">{gpui::div().flex().flex_col().gap(px(16.)).children(groups)}</div>
-                <button id="add-host" disabled={self.state.busy() || self.state.plan.is_some()} class="m-4 p-2 rounded-md border hover:opacity-70" style={|s|s.border_dashed().border_color(theme.control_border).flex_row().gap(px(6.)).text_size(px(11.5)).focus_visible(|s|s.border_color(theme.accent))} aria-label="Add disk or SSH host"
-                    on:click={cx.listener(|this,_,window,cx|{this.connecting= !this.connecting;this.host_focus.focus(window,cx);cx.notify();})}>{glyph(Glyph::Plus,14.,theme.muted)}"Add disk or SSH host"</button>
+                <div id="machine-list" class="flex-1 overflow-y-scroll">{gpui::div().flex().flex_col().gap(px(14.)).children(groups)}</div>
+                <button id="add-host" disabled={self.state.busy() || self.state.plan.is_some()} style={|s|s.m(px(8.)).h(px(32.)).rounded(px(8.)).border_1().border_color(theme.dashed).border_dashed().flex_row().items_center().justify_center().gap(px(6.)).text_size(px(12.)).text_color(theme.secondary).focus_visible(|s|s.border_color(theme.accent))} aria-label="Add disk or SSH host"
+                    on:click={cx.listener(|this,_,window,cx|{this.connecting= !this.connecting;this.host_input.clear();this.host_focus.focus(window,cx);cx.notify();})}>{glyph(Glyph::Plus,12.,theme.secondary)}"Add disk or SSH host"</button>
             </aside>
         }.into_any_element()
     }
@@ -374,7 +395,7 @@ impl DiskView {
                 report.freed.0 as f32 / total as f32
             };
             return rake::view! {
-                <section class="px-4 pt-4 pb-2 gap-2" aria-label="Cleaned space and recoverable Trash">
+                <section class="px-4 pb-4" style={|s|s.gap(px(10.))} aria-label="Cleaned space and recoverable Trash">
                     <div class="w-full" style={|s|s.h(px(30.)).rounded(px(4.)).overflow_hidden().bg(theme.chip)}>
                         <div style={move |s|s.h_full().w(gpui::relative(ratio)).rounded(px(4.)).bg(theme.success)}/>
                     </div>
@@ -394,7 +415,7 @@ impl DiskView {
         });
         let scale = cell_scale(&totals, width);
         let cell_bytes = scale.saturating_mul(1_000_000_000);
-        let mut groups = Vec::new();
+        let mut cells = Vec::new();
         let mut legends = Vec::new();
         for (index, category) in Category::ALL.into_iter().enumerate() {
             let total = totals[index];
@@ -407,51 +428,46 @@ impl DiskView {
                 .iter()
                 .filter(|i| i.category == category && self.state.selection.0.contains(&i.id))
                 .fold(0u64, |n, i| n.saturating_add(i.bytes.0));
-            let cells = total.div_ceil(cell_bytes);
+            let count = crate::presentation::cell_count(total, cell_bytes);
             let color = theme.category(category);
-            groups.push(
-                gpui::div()
-                    .flex()
-                    .flex_row()
-                    .flex_grow(cells as f32)
-                    .flex_basis(px(0.))
-                    .min_w(px(0.))
-                    .gap(px(2.))
-                    .children((0..cells).map(|i| {
-                        let fraction = (chosen.saturating_sub(i * cell_bytes) as f32
-                            / cell_bytes.min(total.saturating_sub(i * cell_bytes)) as f32)
-                            .clamp(0., 1.);
-                        gpui::div()
-                            .relative()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .h(px(30.))
-                            .rounded(px(4.))
-                            .overflow_hidden()
-                            .bg(color.opacity(0.2))
-                            .child(
-                                gpui::div()
-                                    .h_full()
-                                    .w(gpui::relative(fraction))
-                                    .rounded(px(4.))
-                                    .bg(color),
-                            )
-                    }))
-                    .into_any_element(),
-            );
+            let has_previous = !cells.is_empty();
+            for i in 0..count {
+                let picked = chosen.saturating_add(cell_bytes / 2) / cell_bytes;
+                cells.push(
+                    gpui::div()
+                        .relative()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .h(px(30.))
+                        .ml(px(if has_previous && i == 0 { 4. } else { 0. }))
+                        .rounded(px(4.))
+                        .overflow_hidden()
+                        .bg(if i < picked {
+                            color
+                        } else {
+                            color.opacity(0.2)
+                        })
+                        .into_any_element(),
+                );
+            }
+            let short = match category {
+                Category::PackageCaches => "Packages",
+                Category::AgentSessions => "Agents",
+                Category::TemporaryFiles => "Temp",
+                _ => category.label(),
+            };
             legends.push(rake::view! {
-                <div id={SharedString::from(format!("legend-{category:?}"))} class="flex-row items-center gap-1" style={|s|s.text_size(px(11.5))}>
+                <div id={SharedString::from(format!("legend-{category:?}"))} tooltip={tooltip(format!("{}: {} chosen / {} total",category.label(),Bytes(chosen),Bytes(total)))} class="flex-row items-center" style={|s|s.gap(px(6.)).text_size(px(11.5)).text_color(theme.secondary)}>
                     <span style={move |s|s.w(px(8.)).h(px(8.)).rounded(px(3.)).bg(color)}/>
-                    <span>{category.label()}</span>
-                    <span style={|s|s.font_family("Geist Mono").text_color(theme.muted)}>{format!("{}/{}",Bytes(chosen),Bytes(total))}</span>
+                    <span>{short}</span>
+                    <span style={|s|s.font_family("Geist Mono").text_color(theme.muted)}>{format!("{}/{}",chosen.saturating_add(500_000_000)/1_000_000_000,crate::presentation::cell_count(total,1_000_000_000))}</span>
                 </div>
             }.into_any_element());
         }
         rake::view! {
-            <section class="px-4 pt-4 pb-2 gap-2" aria-label="Selected and kept space by category">
-                <div id="cell-bar" class="flex-row w-full" style={|s|s.h(px(30.)).gap(px(6.)).overflow_hidden()}>{gpui::div().w_full().flex().flex_row().gap(px(6.)).children(groups)}</div>
-                {gpui::div().flex().flex_row().flex_wrap().gap(px(8.)).children(legends)}
-                <p style={|s|s.font_family("Geist Mono").text_size(px(11.5)).text_color(theme.muted)}>{format!("each cell = {scale} GB")}</p>
+            <section class="px-4" style={|s|s.pb(px(16.)).gap(px(10.))} aria-label="Selected and kept space by category">
+                <div id="cell-bar" tooltip={tooltip(format!("Each cell represents {scale} GB. Solid color is selected; tinted color is kept."))} aria-label={format!("Disk cleanup summary, {scale} GB per cell")} class="flex-row w-full" style={|s|s.h(px(30.)).gap(px(2.)).overflow_hidden()}>{gpui::div().w_full().flex().flex_row().gap(px(2.)).children(cells)}</div>
+                {gpui::div().flex().flex_row().flex_wrap().gap_y(px(6.)).gap_x(px(16.)).children(legends)}
             </section>
         }.into_any_element()
     }
@@ -487,20 +503,32 @@ impl DiskView {
             "worktree" => "GIT",
             _ => "",
         };
-        rake::view! {
-            <div id={SharedString::from(format!("row-{}",item.id))} class="flex-row items-center gap-2" style={|s|s.pl(px(47.)).pr(px(16.)).h(px(28.)).bg(rake::theme::current::<Theme>().inset).text_size(px(12.))}>
-                {self.checkbox(format!("select-{}",item.id),item.category,format!("Select {}: {}",item.name,chip),row.items.iter().map(|i|i.id.clone()).collect(),selected,cx)}
-                <div class="relative" style={|s|s.w(px(26.)).h(px(24.)).flex_shrink_0()}>
-                    {icon}
-                    <span class="absolute" style={|s|s.bottom(px(-2.)).right(px(-2.)).text_size(px(7.)).font_weight(FontWeight::SEMIBOLD).bg(rake::theme::current::<Theme>().badge(language)).text_color(rake::theme::current::<Theme>().surface).border_1().border_color(rake::theme::current::<Theme>().surface).rounded(px(4.)).px(px(2.))}>{language}</span>
+        let theme = *rake::theme::current::<Theme>();
+        list_row([
+            gpui::div().into_any_element(),
+            self.checkbox(format!("select-{}",item.id),item.category,format!("Select {}: {}",item.name,chip),(row.items.iter().map(|i|i.id.clone()).collect(),selected),true,cx),
+            rake::view! {
+                <div class="flex-row items-center min-w-0 w-full" style={|s|s.gap(px(8.))}>
+                    <div class="relative" style={|s|s.w(px(22.)).h(px(22.)).flex_shrink_0()}>
+                        {icon}
+                        if !language.is_empty() {
+                            <span class="absolute" style={|s|s.bottom(px(-3.)).right(px(-5.)).min_w(px(12.)).h(px(11.)).text_size(px(7.)).line_height(px(9.)).font_weight(FontWeight::SEMIBOLD).bg(theme.badge(language)).text_color(theme.surface).border_1().border_color(theme.surface).rounded(px(3.)).px(px(2.)).text_align(gpui::TextAlign::Center)}>{language}</span>
+                        }
+                    </div>
+                    <p ellipsis tooltip={tooltip(item.path.display().to_string())} class="flex-1 min-w-0" style={|s|s.text_size(px(12.5))}>{item.name.clone()}</p>
                 </div>
-                <p ellipsis tooltip={tooltip(item.path.display().to_string())} class="flex-1 min-w-0">{item.name.clone()}</p>
-                <p ellipsis tooltip={tooltip(format!("{}\n{}",row.items.iter().map(|i|i.path.display().to_string()).collect::<Vec<_>>().join("\n"),item.regenerate))} style={|s|s.max_w(px(148.)).font_family("Geist Mono").text_size(px(11.5)).px(px(4.)).rounded(px(3.)).bg(rake::theme::current::<Theme>().chip)}>{chip}</p>
-                <p style={move |s|s.w(px(86.)).flex_shrink_0().text_size(px(10.5)).text_color(if item.stale {rake::theme::current::<Theme>().tier(Tier::Rebuild)} else {rake::theme::current::<Theme>().muted})}>{note}</p>
-                <p style={|s|s.w(px(72.)).flex_shrink_0().font_family("Geist Mono").text_size(px(12.5)).text_align(gpui::TextAlign::Right)}>{row.bytes().to_string()}</p>
-                <span style={|s|s.w(px(10.))}/>
-            </div>
-        }.into_any_element()
+            }.into_any_element(),
+            rake::view! {
+                <div class="w-full min-w-0 flex-row items-center overflow-hidden">
+                    if !language.is_empty() {
+                        <p ellipsis tooltip={tooltip(format!("{}\n{}",row.items.iter().map(|i|i.path.display().to_string()).collect::<Vec<_>>().join("\n"),item.regenerate))} class="min-w-0" style={|s|s.font_family("Geist Mono").text_size(px(10.5)).px(px(6.)).py(px(1.)).rounded(px(5.)).bg(theme.chip).text_color(theme.secondary)}>{chip}</p>
+                    }
+                </div>
+            }.into_any_element(),
+            rake::view! {<p style={move |s|s.w(px(76.)).text_size(px(11.)).text_color(if item.stale {theme.tier(Tier::Rebuild)} else {theme.hdd})}>{note}</p>}.into_any_element(),
+            rake::view! {<p style={|s|s.w_full().font_family("Geist Mono").text_size(px(12.)).text_color(theme.secondary).text_align(gpui::TextAlign::Right)}>{space_label(row.bytes())}</p>}.into_any_element(),
+            gpui::div().into_any_element(),
+        ],28.).id(SharedString::from(format!("row-{}",item.id))).bg(theme.inset).into_any_element()
     }
 
     fn plan_sheet(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
@@ -623,24 +651,22 @@ impl DiskView {
                 Tier::Review => ("REVIEW", rake::theme::current::<Theme>().tier(Tier::Review)),
             }
         };
-        rake::view! {
-                <div id={SharedString::from(format!("category-{category:?}"))}>
-                    <div class="flex-row items-center gap-2 px-4" style={|s|s.h(px(36.)).border_b_1().border_color(rake::theme::current::<Theme>().divider)}>
-                        {self.checkbox(format!("select-{category:?}"),category,format!("Select {}",category.label()),ids,selected,cx)}
-                        {self.icon(category.icon(),26.)}
-                        <button id={SharedString::from(format!("expand-{category:?}"))} aria-label={format!("{} details",category.label())} aria-expanded={expanded} disabled={self.state.plan.is_some()} class="flex-1 min-w-0 flex-row items-center gap-2"
-                            style={|s|s.h(px(34.)).justify_start().focus_visible(|s|s.border_1().border_color(rake::theme::current::<Theme>().accent).rounded(px(4.)))}
-                            on:click={cx.listener(move |this,_,_,cx|{this.toggle_category(category,cx);})}>
-                            <p ellipsis style={|s|s.flex_shrink_0().font_weight(FontWeight::MEDIUM).text_size(px(13.5))}>{category.label()}</p>
-                            <p ellipsis class="min-w-0" style={|s|s.text_color(rake::theme::current::<Theme>().muted).text_size(px(12.))}>{rdisk_rules::category_description(category)}</p>
-                        </button>
-                        <span style={|s|s.w(px(16.)).flex_shrink_0()}/>
-                        <span style={move |s|s.w(px(54.)).flex_shrink_0().text_size(px(10.)).letter_spacing(px(0.7)).text_color(risk_color)}>{risk}</span>
-                        <span style={|s|s.w(px(72.)).flex_shrink_0().font_family("Geist Mono").text_size(px(12.5)).text_align(gpui::TextAlign::Right)}>{bytes.to_string()}</span>
-                        <button id={SharedString::from(format!("chevron-{category:?}"))} aria-label={format!("Toggle {} details",category.label())} aria-expanded={expanded} disabled={self.state.plan.is_some()} style={|s|s.w(px(14.)).h(px(28.)).focus_visible(|s|s.border_1().border_color(rake::theme::current::<Theme>().accent))} on:click={cx.listener(move |this,_,_,cx|{this.toggle_category(category,cx);})}>{glyph(Glyph::Chevron(expanded),12.,rake::theme::current::<Theme>().muted)}</button>
-                    </div>
-                </div>
-            }.into_any_element()
+        let theme = *rake::theme::current::<Theme>();
+        list_row([
+            self.checkbox(format!("select-{category:?}"),category,format!("Select {}",category.label()),(ids,selected),false,cx),
+            self.icon(category.icon(),26.),
+            rake::view! {
+                <button id={SharedString::from(format!("expand-{category:?}"))} aria-label={format!("{} details",category.label())} aria-expanded={expanded} disabled={self.state.plan.is_some()} class="w-full min-w-0 flex-row" style={|s|s.items_baseline().gap(px(8.)).justify_start().focus_visible(|s|s.bg(theme.inset))}
+                    on:click={cx.listener(move |this,_,_,cx|this.toggle_category(category,cx))}>
+                    <p style={|s|s.flex_shrink_0().font_weight(FontWeight::MEDIUM).text_size(px(13.5))}>{category.label()}</p>
+                    <p ellipsis class="min-w-0" style={|s|s.text_color(theme.muted).text_size(px(12.))}>{rdisk_rules::category_description(category)}</p>
+                </button>
+            }.into_any_element(),
+            gpui::div().into_any_element(),
+            rake::view! {<span style={move |s|s.text_size(px(10.)).font_weight(FontWeight::MEDIUM).text_color(risk_color)}>{risk}</span>}.into_any_element(),
+            rake::view! {<p style={|s|s.w_full().font_family("Geist Mono").text_size(px(12.5)).text_align(gpui::TextAlign::Right)}>{space_label(bytes)}</p>}.into_any_element(),
+            rake::view! {<button id={SharedString::from(format!("chevron-{category:?}"))} aria-label={format!("Toggle {} details",category.label())} aria-expanded={expanded} disabled={self.state.plan.is_some()} style={|s|s.w_full().h(px(28.)).items_center().justify_end().focus_visible(|s|s.border_1().border_color(theme.accent))} on:click={cx.listener(move |this,_,_,cx|this.toggle_category(category,cx))}>{glyph(Glyph::Chevron(expanded),11.,theme.disclosure)}</button>}.into_any_element(),
+        ],37.).id(SharedString::from(format!("category-{category:?}"))).border_b_1().border_color(theme.divider).into_any_element()
     }
 }
 
@@ -667,6 +693,12 @@ impl Render for DiskView {
         }
         let busy = self.state.busy();
         let chosen = self.state.selection.bytes(&self.state.items);
+        // Native macOS window controls remain in the title row when the sidebar is hidden.
+        let titlebar_inset = if cfg!(target_os = "macos") && !self.sidebar {
+            96.
+        } else {
+            16.
+        };
         let status = match self.state.phase {
             Phase::Scanning => "Scanning…",
             Phase::Cleaning => "Cleaning…",
@@ -676,25 +708,24 @@ impl Render for DiskView {
             Phase::Ready => "Ready to clean",
         };
         rake::view! {
-            <main id="rdisk" class="size-full flex-row relative" tab-navigation style={|s|s.bg(rake::theme::current::<Theme>().surface).text_color(rake::theme::current::<Theme>().ink).font_family("Geist").text_size(px(13.)).font_weight(FontWeight::NORMAL)}>
+            <main id="rdisk" class="size-full flex-row relative" tab-navigation style={|s|s.bg(rake::theme::current::<Theme>().surface).text_color(rake::theme::current::<Theme>().ink).font_family("Geist").text_size(px(13.)).font_weight(FontWeight::NORMAL).font_features(gpui::FontFeatures(Arc::new(vec![("tnum".into(),1)]))).line_height(gpui::relative(1.35))}>
                 if self.sidebar { {self.sidebar(cx)} }
                 <section class="flex-1 min-w-0">
-                    <header class="flex-row items-center px-4 gap-2" style={|s|s.h(px(52.)).flex_shrink_0()}>
-                        if !self.sidebar {<button id="show-sidebar" aria-label="Show sidebar" class="px-2" on:click={cx.listener(|this,_,_,cx|{this.sidebar=true;cx.notify();})}>{glyph(Glyph::Sidebar,16.,rake::theme::current::<Theme>().muted)}</button>}
-                        <p ellipsis class="flex-1" style={|s|s.text_size(px(15.)).font_weight(FontWeight::MEDIUM)}>{self.state.disk_name.clone()}</p>
+                    <header class="flex-row items-center px-4" style={move |s|s.gap(px(12.)).h(px(52.)).pl(px(titlebar_inset)).flex_shrink_0()}>
+                        if !self.sidebar {<button id="show-sidebar" aria-label="Show sidebar" class="px-2" on:click={cx.listener(|this,_,_,cx|{this.sidebar=true;cx.notify();})}>{self.icon("sidebar",17.)}</button>}
+                        <p ellipsis class="flex-1 min-w-0" style={|s|s.text_size(px(15.)).font_weight(FontWeight::MEDIUM)}>{self.state.disk_name.clone()}</p>
+                        if self.state.phase!=Phase::Ready || self.state.report.is_some() {
                         <p ellipsis style={|s|s.max_w(px(190.)).text_size(px(11.)).text_color(rake::theme::current::<Theme>().muted)}>{if let Some(report)=&self.state.report {if report.restored {format!("Restored {} items",report.completed.len())} else {format!("{} freed · {} in Trash",report.freed,report.trashed)}} else if self.state.message.is_empty() {status.to_owned()} else {self.state.message.clone()}}</p>
+                        }
                         if self.state.phase==Phase::Scanning {<button id="cancel-scan" class="p-1" on:click={cx.listener(|_,_,_,cx|cx.emit(Intent::Cancel))}>"Cancel"</button>}
                         if self.state.report.as_ref().is_some_and(|r|r.undo_available) {
                             <button id="undo" disabled={busy} style={|s|s.text_size(px(11.5)).p(px(4.))} on:click={cx.listener(|_,_,_,cx|cx.emit(Intent::Undo))}>"Undo"</button>
                         }
-                        if !busy && self.state.plan.is_none() && !self.state.root.as_os_str().is_empty() {
-                            <button id="rescan" class="p-1" style={|s|s.text_size(px(11.5))} on:click={cx.listener(|this,_,_,cx|cx.emit(Intent::Scan {host:this.state.host.clone(),root:this.state.root.clone(),name:this.state.disk_name.clone()}))}>"Rescan"</button>
-                        }
                         <button id="clean" focus={&self.clean_focus} aria-label="Review clean plan"
                             disabled={busy || self.state.plan.is_some() || self.state.selection.0.is_empty()}
-                            style={|s|s.h(px(30.)).px(px(12.)).rounded(px(8.)).bg(rake::theme::current::<Theme>().accent).text_color(rake::theme::current::<Theme>().surface).font_weight(FontWeight::MEDIUM).focus_visible(|s|s.border_2().border_color(rake::theme::current::<Theme>().focus))}
+                            style={|s|s.h(px(30.)).px(px(14.)).rounded(px(8.)).bg(rake::theme::current::<Theme>().accent).text_color(rake::theme::current::<Theme>().surface).font_weight(FontWeight::NORMAL).focus_visible(|s|s.border_2().border_color(rake::theme::current::<Theme>().focus))}
                             on:click={cx.listener(move |_,_,_,cx|cx.emit(Intent::Plan))}>
-                            {format!("Clean {chosen}")}
+                            {format!("Clean {}",space_label(chosen))}
                         </button>
                     </header>
                     {self.cell_bar((f32::from(window.viewport_size().width)-if self.sidebar {216.} else {0.}-32.).max(1.))}
@@ -708,7 +739,7 @@ impl Render for DiskView {
                                         "backspace"=>{this.host_input.pop();},
                                         "escape"=>this.connecting=false,
                                         "enter" if !this.host_input.is_empty()=>{cx.emit(Intent::Connect(this.host_input.clone()));this.connecting=false;},
-                                        "v" if event.keystroke.modifiers.secondary()=>{if let Some(text)=cx.read_from_clipboard().and_then(|i|i.text()) {this.host_input=text.trim().chars().filter(|c|c.is_ascii_alphanumeric()||"._-@:[]".contains(*c)).take(255).collect();}},
+                                        "v" if event.keystroke.modifiers.secondary(cx)=>{if let Some(text)=cx.read_from_clipboard().and_then(|i|i.text()) {this.host_input=text.trim().chars().filter(|c|c.is_ascii_alphanumeric()||"._-@:[]".contains(*c)).take(255).collect();}},
                                         _ if !event.keystroke.modifiers.platform && !event.keystroke.modifiers.control && this.host_input.len()<255 && event.keystroke.key_char.as_deref().unwrap_or(&event.keystroke.key).len()==1=>{let key=event.keystroke.key_char.as_deref().unwrap_or(&event.keystroke.key);if key.bytes().all(|b|b.is_ascii_alphanumeric()||b"._-@:[]".contains(&b)) {this.host_input.push_str(key);}},
                                         _=>return,
                                     }
@@ -741,6 +772,34 @@ impl Render for DiskView {
             </main>
         }
     }
+}
+
+fn list_row(children: [gpui::AnyElement; 7], height: f32) -> gpui::Div {
+    const TRACKS: [Option<f32>; 7] = [
+        Some(24.),
+        Some(30.),
+        None,
+        Some(104.),
+        Some(64.),
+        Some(70.),
+        Some(22.),
+    ];
+    gpui::div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .w_full()
+        .h(px(height))
+        .px(px(16.))
+        .children(children.into_iter().zip(TRACKS).map(|(child, width)| {
+            let track = gpui::div().flex().flex_row().items_center().min_w(px(0.));
+            let track = if let Some(width) = width {
+                track.w(px(width)).flex_shrink_0()
+            } else {
+                track.flex_1()
+            };
+            track.child(child)
+        }))
 }
 
 struct Hint(String);

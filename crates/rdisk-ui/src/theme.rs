@@ -16,6 +16,8 @@ pub struct Theme {
     pub ink: Rgba,
     /// Secondary ink and disconnected status.
     pub muted: Rgba,
+    /// Category disclosure arrows.
+    pub disclosure: Rgba,
     /// Sidebar border.
     pub border: Rgba,
     /// Category separators.
@@ -30,6 +32,12 @@ pub struct Theme {
     pub focus: Rgba,
     /// Inset folder chips and empty usage tracks.
     pub chip: Rgba,
+    /// Secondary text in capacity labels, legends and item sizes.
+    pub secondary: Rgba,
+    /// Empty disk usage track.
+    pub track: Rgba,
+    /// Dashed add-disk outline.
+    pub dashed: Rgba,
     /// HDD and unknown medium.
     pub hdd: Rgba,
     /// Connected status and actual freed space.
@@ -87,15 +95,19 @@ impl Default for Theme {
             surface: gpui::rgb(0xFFFFFF),
             sidebar: gpui::rgb(0xF6F6F8),
             inset: gpui::rgb(0xFBFBFC),
-            ink: gpui::rgb(0x242429),
-            muted: gpui::rgb(0x777781),
+            ink: gpui::rgb(0x17181C),
+            muted: gpui::rgb(0x7A7E88),
+            disclosure: gpui::rgb(0x8B8F99),
             border: gpui::rgb(0xECECEF),
             divider: gpui::rgb(0xF0F0F2),
             card_border: gpui::rgb(0xE2E2E7),
-            control_border: gpui::rgb(0xCACAD1),
+            control_border: gpui::rgb(0xC4C6CD),
             accent: gpui::rgb(0x6D4ED8),
             focus: gpui::rgb(0xBCA9FF),
-            chip: gpui::rgb(0xEFEFF3),
+            chip: gpui::rgb(0xF2F2F5),
+            secondary: gpui::rgb(0x4A4D57),
+            track: gpui::rgb(0xE6E6EA),
+            dashed: gpui::rgb(0xD4D5DB),
             hdd: gpui::rgb(0x6B6F7A),
             success: gpui::rgb(0x12B886),
             tiers: [
@@ -111,7 +123,7 @@ impl Default for Theme {
                 gpui::rgb(0x3B82F6),
                 gpui::rgb(0x5B3FD6),
             ],
-            scrim: gpui::rgba(0x24242938),
+            scrim: gpui::rgba(0x17181C38),
         }
     }
 }

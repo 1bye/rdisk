@@ -7,7 +7,6 @@ pub(crate) enum Glyph {
     Check,
     Dash,
     Chevron(bool),
-    Sidebar,
     Plus,
 }
 
@@ -16,20 +15,21 @@ pub(crate) fn glyph(kind: Glyph, size: f32, color: Rgba) -> gpui::AnyElement {
         |_, _, _| (),
         move |bounds, (), window, _| {
             let segments: &[&[(f32, f32)]] = match kind {
-                Glyph::Check => &[&[(3., 8.), (6.5, 11.5), (13., 4.5)]],
-                Glyph::Dash => &[&[(3., 8.), (13., 8.)]],
-                Glyph::Chevron(false) => &[&[(6., 3.), (11., 8.), (6., 13.)]],
-                Glyph::Chevron(true) => &[&[(3., 6.), (8., 11.), (13., 6.)]],
-                Glyph::Sidebar => &[
-                    &[(2., 3.), (14., 3.), (14., 13.), (2., 13.), (2., 3.)],
-                    &[(6., 3.), (6., 13.)],
-                ],
-                Glyph::Plus => &[&[(8., 3.), (8., 13.)], &[(3., 8.), (13., 8.)]],
+                Glyph::Check => &[&[(5., 12.), (10., 17.), (19., 7.)]],
+                Glyph::Dash => &[&[(6., 12.), (18., 12.)]],
+                Glyph::Chevron(false) => &[&[(9., 6.), (15., 12.), (9., 18.)]],
+                Glyph::Chevron(true) => &[&[(6., 9.), (12., 15.), (18., 9.)]],
+                Glyph::Plus => &[&[(12., 5.), (12., 19.)], &[(5., 12.), (19., 12.)]],
             };
-            let mut path = PathBuilder::stroke(px(1.5));
+            let stroke = match kind {
+                Glyph::Check | Glyph::Dash => 4.,
+                Glyph::Chevron(_) => 3.,
+                Glyph::Plus => 2.5,
+            };
+            let mut path = PathBuilder::stroke(px(stroke * size / 24.));
             for segment in segments {
                 for (index, &(x, y)) in segment.iter().enumerate() {
-                    let p = bounds.origin + point(px(x * size / 16.), px(y * size / 16.));
+                    let p = bounds.origin + point(px(x * size / 24.), px(y * size / 24.));
                     if index == 0 {
                         path.move_to(p);
                     } else {
