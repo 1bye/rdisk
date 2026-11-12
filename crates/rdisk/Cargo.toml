@@ -39,8 +39,8 @@ icon = ".bundle-assets/icon.svg"
 minimum_system_version = "13.0"
 
 [target.'cfg(target_os = "macos")'.dependencies]
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSWorkspace", "NSImage"] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSData"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSWorkspace", "NSImage", "NSBitmapImageRep", "NSGraphicsContext", "NSImageRep", "NSGraphics", "objc2-core-foundation"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSData", "NSDictionary", "NSGeometry"] }
 
 [[package.metadata.rake.bundle.resources]]
 from = ".bundle-assets/agents"
@@ -52,3 +52,6 @@ NSDocumentsFolderUsageDescription = "rdisk looks for rebuildable developer proje
 NSDesktopFolderUsageDescription = "rdisk looks for rebuildable developer project output on your Desktop."
 NSRemovableVolumesUsageDescription = "rdisk scans the removable disk you select and presents an exact clean plan."
 NSNetworkVolumesUsageDescription = "rdisk scans the mounted network disk you select and presents an exact clean plan."
+
+[target.'cfg(target_os = "macos")'.dependencies.objc2]
+version = "0.6"

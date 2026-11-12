@@ -3,7 +3,7 @@
 A macOS-first disk cleaner built with [Rake](../rake). It finds developer build output, package caches, app caches, logs, old agent transcripts, installers, models, and temporary files. The desktop app and headless SSH agent share the same rules, selection, and plan execution.
 
 ```sh
-cargo run
+cargo run --release
 ./scripts/check.sh
 ```
 
@@ -77,11 +77,16 @@ Install the matching Rust target standard libraries first (`rustup target add TA
 ## Packaging
 
 ```sh
-./scripts/bundle.sh --debug
-# Omit --debug for an optimized local bundle.
+./scripts/bundle.sh
+open dist/0/rdisk.app
 ```
 
 This runs Rake's bundle tooling, includes the app icon and staged agents, and writes to `dist/`. Source assets live in root `assets/`; `build.rs` prepares ignored crate-local `.bundle-assets/` because Rake confines package resources to the app crate. The local bundle uses ad-hoc signing. Developer ID signing and notarization require your own release credentials and are not part of a local build.
+
+Use the optimized bundle or `cargo run --release` for normal use. `cargo run` and
+`./scripts/bundle.sh --debug` retain debug information and unoptimized UI layout
+code for development. The item list renders only its viewport; native file icons
+are rasterized to 44×44 PNGs and share a bounded 512-item cache.
 
 ## Workspace
 

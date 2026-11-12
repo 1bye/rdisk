@@ -1,0 +1,40 @@
+{
+  "schema_version": 1,
+  "identifier": "dev.rake.rdisk",
+  "version": "0.1.0",
+  "target": "aarch64-apple-darwin",
+  "engine": "tauri-bundler 2.10.4",
+  "artifacts": [
+    {
+      "path": "0/rdisk.app",
+      "format": "app",
+      "sha256": "f02d3aa068d07387a9722b464c6cadba3c4043b028f161dab03711f05cd55a87",
+      "package_version": "0.1.0",
+      "components": [],
+      "trust": {
+        "signature": "ad_hoc",
+        "timestamped": false,
+        "notarized": false,
+        "stapled": false
+      },
+      "linux": null,
+      "build_number": null,
+      "native_identity": {
+        "msix_name": "dev.rake.rdisk"
+      },
+      "update_policy": {
+        "schema_version": 1,
+        "identifier": "dev.rake.rdisk",
+        "version": "0.1.0",
+        "package_version": "0.1.0",
+        "target": "aarch64-apple-darwin",
+        "format": "app",
+        "owner": "disabled",
+        "channel": "stable",
+        "base_url": null,
+        "public_keys": {}
+      }
+    }
+  ],
+  "custom_artifacts": []
+}

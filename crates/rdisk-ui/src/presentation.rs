@@ -6,6 +6,80 @@ use std::{
     path::PathBuf,
 };
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ContentRow {
+    PreviousUndo,
+    Permission,
+    Category(rdisk_model::Category),
+    Item(Vec<usize>),
+    Empty,
+    Skipped(usize),
+}
+
+impl ContentRow {
+    pub fn key(&self, state: &crate::State) -> String {
+        match self {
+            Self::Item(indices) => format!("item-{}", state.items[indices[0]].id),
+            Self::Skipped(index) => format!(
+                "skipped-{}",
+                state.report.as_ref().expect("report row").skipped[*index]
+                    .path
+                    .display()
+            ),
+            other => format!("{other:?}"),
+        }
+    }
+}
+
+/// Rebuilt on snapshots/expansion, never while the list is merely scrolling.
+pub(crate) fn content_rows(
+    state: &crate::State,
+    expanded: &BTreeSet<rdisk_model::Category>,
+) -> Vec<ContentRow> {
+    let mut rows = Vec::new();
+    if state.undo_available && state.report.is_none() {
+        rows.push(ContentRow::PreviousUndo);
+    }
+    if state.needs_disk_access {
+        rows.push(ContentRow::Permission);
+    }
+    let positions: BTreeMap<_, _> = state
+        .items
+        .iter()
+        .enumerate()
+        .map(|(index, item)| (item.id.as_str(), index))
+        .collect();
+    for category in rdisk_model::Category::ALL {
+        let items: Vec<_> = state
+            .items
+            .iter()
+            .filter(|item| item.category == category)
+            .collect();
+        if items.is_empty() {
+            continue;
+        }
+        rows.push(ContentRow::Category(category));
+        if expanded.contains(&category) {
+            rows.extend(project_rows(&items).into_iter().map(|group| {
+                ContentRow::Item(
+                    group
+                        .items
+                        .iter()
+                        .map(|item| positions[item.id.as_str()])
+                        .collect(),
+                )
+            }));
+        }
+    }
+    if state.items.is_empty() {
+        rows.push(ContentRow::Empty);
+    }
+    if let Some(report) = &state.report {
+        rows.extend((0..report.skipped.len()).map(ContentRow::Skipped));
+    }
+    rows
+}
+
 pub(crate) struct ItemRow<'a> {
     pub items: Vec<&'a Item>,
 }

@@ -30,6 +30,13 @@ impl Drop for Root {
 
 impl Root {
     fn intent(&mut self, intent: &Intent, cx: &mut Context<Self>) {
+        if let Intent::LoadIcons(ids) = intent {
+            self.view.update(cx, |view, cx| {
+                crate::icons::apply(view, ids, cx);
+                cx.notify();
+            });
+            return;
+        }
         if matches!(intent, Intent::Cancel) {
             self.backend.cancel();
             return;
@@ -68,7 +75,7 @@ impl Root {
                         Intent::Undo => backend.request(&host, Request::Undo).map(|_| ()),
                         Intent::Connect(host) => backend.connect(host),
                         Intent::AllowDiskAccess => open_disk_access(),
-                        Intent::Cancel | Intent::DismissPlan => Ok(()),
+                        Intent::Cancel | Intent::DismissPlan | Intent::LoadIcons(_) => Ok(()),
                     };
                     if let Err(error) = &result {
                         backend.update(|s| {
@@ -181,7 +188,6 @@ fn app() -> Result<App, Box<dyn std::error::Error>> {
                             let snapshot = updates.snapshot();
                             if weak
                                 .update(&mut context, |view, cx| {
-                                    crate::icons::apply(view, &snapshot);
                                     view.set_state(snapshot, cx);
                                 })
                                 .is_err()

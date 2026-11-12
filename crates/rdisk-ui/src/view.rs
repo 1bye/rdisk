@@ -1,11 +1,13 @@
 //! Compact native layout, selection controls, and exact-plan confirmation.
 
 use crate::glyph::{Glyph, glyph};
-use crate::presentation::{ItemRow, age_note, cell_scale, project_rows};
+use crate::icon_cache::IconCache;
+use crate::presentation::{ContentRow, ItemRow, age_note, cell_scale, content_rows};
 use crate::{Intent, Phase, State, Theme};
 use rake::gpui::{
     self, AppContext, ColorExt, Context, EventEmitter, FontWeight, Image, ImageFormat,
-    InteractiveElement, IntoElement, ParentElement, Render, SharedString, Styled, Window, px,
+    InteractiveElement, IntoElement, ParentElement, Render, SharedString,
+    StatefulInteractiveElement, Styled, Window, px,
 };
 use rdisk_model::{Bytes, Category, CleanAction, Tier, VolumeKind};
 use std::{
@@ -22,11 +24,25 @@ pub struct DiskView {
     host_input: String,
     host_focus: gpui::FocusHandle,
     icons: BTreeMap<&'static str, Arc<Image>>,
-    file_icons: BTreeMap<String, Arc<Image>>,
+    file_icons: IconCache,
+    rows: Vec<VirtualRow>,
+    list: gpui::ListState,
+    list_width: gpui::Pixels,
+    list_focus: gpui::FocusHandle,
+    pending_icons: BTreeSet<String>,
+    icons_queued: bool,
+    #[cfg(test)]
+    rendered_rows: BTreeSet<usize>,
     clean_focus: gpui::FocusHandle,
     sheet_focus: [gpui::FocusHandle; 5],
     sheet_plan: Option<String>,
     plan_groups: BTreeSet<usize>,
+}
+
+struct VirtualRow {
+    key: String,
+    kind: ContentRow,
+    focus: gpui::FocusHandle,
 }
 
 impl EventEmitter<Intent> for DiskView {}
@@ -61,7 +77,7 @@ impl DiskView {
                 include_bytes!("../../../assets/icons/hard-drive.svg"),
             ),
         ];
-        Self {
+        let mut view = Self {
             state,
             expanded: BTreeSet::new(),
             sidebar: true,
@@ -77,28 +93,162 @@ impl DiskView {
                     )
                 })
                 .collect(),
-            file_icons: BTreeMap::new(),
+            file_icons: IconCache::default(),
+            rows: Vec::new(),
+            list: gpui::ListState::new(0, gpui::ListAlignment::Top, px(56.)),
+            list_width: px(0.),
+            list_focus: cx.focus_handle().tab_stop(true),
+            pending_icons: BTreeSet::new(),
+            icons_queued: false,
+            #[cfg(test)]
+            rendered_rows: BTreeSet::new(),
             clean_focus: cx.focus_handle(),
             sheet_focus: std::array::from_fn(|_| cx.focus_handle()),
             sheet_plan: None,
             plan_groups: BTreeSet::from([1]),
-        }
+        };
+        view.rebuild_rows(true, cx);
+        view
     }
 
     /// Replaces the presentation snapshot; expansion survives streaming size updates.
     pub fn set_state(&mut self, state: State, cx: &mut Context<Self>) {
+        let new_root = self.state.host != state.host || self.state.root != state.root;
         self.state = state;
+        let ids = if new_root {
+            BTreeSet::new()
+        } else {
+            self.state
+                .items
+                .iter()
+                .map(|item| item.id.as_str())
+                .collect()
+        };
+        for icon in self.file_icons.retain(&ids) {
+            icon.remove_asset(cx);
+        }
+        self.rebuild_rows(new_root, cx);
         cx.notify();
     }
 
-    /// Supplies an OS-provided file icon obtained by the application's platform adapter.
-    pub fn set_icon(&mut self, id: String, icon: Arc<Image>) {
-        self.file_icons.insert(id, icon);
+    /// Admits an icon lookup only for a current local item that is not cached.
+    pub fn icon_path(&self, id: &str) -> Option<std::path::PathBuf> {
+        if self.state.host != "local" || self.file_icons.contains(id) {
+            return None;
+        }
+        self.state
+            .items
+            .iter()
+            .find(|item| item.id == id)
+            .map(|item| item.path.clone())
     }
 
-    /// Whether an OS icon is already retained for this item.
-    pub fn has_icon(&self, id: &str) -> bool {
-        self.file_icons.contains_key(id)
+    /// Retains a small native icon or a failed-lookup marker; evicts unused GPU assets.
+    pub fn set_icon(&mut self, id: String, icon: Option<Arc<Image>>, cx: &mut Context<Self>) {
+        for old in self.file_icons.insert(id, icon) {
+            old.remove_asset(cx);
+        }
+    }
+
+    fn rebuild_rows(&mut self, reset: bool, cx: &mut Context<Self>) {
+        let top = self.list.logical_scroll_top();
+        let anchor = (!reset)
+            .then(|| self.rows.get(top.item_ix).map(|row| row.key.clone()))
+            .flatten();
+        let old_count = self.rows.len();
+        let mut old: BTreeMap<_, _> = self
+            .rows
+            .drain(..)
+            .map(|row| (row.key, row.focus))
+            .collect();
+        self.rows = content_rows(&self.state, &self.expanded)
+            .into_iter()
+            .map(|kind| {
+                let key = kind.key(&self.state);
+                let focus = old.remove(&key).unwrap_or_else(|| cx.focus_handle());
+                VirtualRow { key, kind, focus }
+            })
+            .collect();
+        self.list.splice_focusable(
+            0..old_count,
+            self.rows.iter().map(|row| Some(row.focus.clone())),
+        );
+        self.list = self.list.clone().with_uniform_item_height(px(28.));
+        let index = anchor.and_then(|key| self.rows.iter().position(|row| row.key == key));
+        self.list.scroll_to(gpui::ListOffset {
+            item_ix: index.unwrap_or(0),
+            offset_in_item: if index.is_some() {
+                top.offset_in_item
+            } else {
+                px(0.)
+            },
+        });
+    }
+
+    fn toggle_category(&mut self, category: Category, cx: &mut Context<Self>) {
+        if !self.expanded.insert(category) {
+            self.expanded.remove(&category);
+        }
+        self.rebuild_rows(false, cx);
+        cx.notify();
+    }
+
+    fn render_row(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        #[cfg(test)]
+        self.rendered_rows.insert(index);
+        let row = &self.rows[index];
+        let kind = row.kind.clone();
+        let key = row.key.clone();
+        let focus = row.focus.clone();
+        let content=match kind {
+            ContentRow::Category(category)=>self.category(category,cx),
+            ContentRow::Item(indices)=>{
+                let id=self.state.items[indices[0]].id.clone();
+                if self.state.host=="local" && !self.file_icons.contains(&id) {
+                    self.pending_icons.insert(id);
+                    if !self.icons_queued {
+                        self.icons_queued=true;
+                        cx.defer_in(window,|this,_,cx| {
+                            this.icons_queued=false;
+                            cx.emit(Intent::LoadIcons(std::mem::take(&mut this.pending_icons).into_iter().collect()));
+                        });
+                    }
+                }
+                self.item(&ItemRow{items:indices.iter().map(|index|&self.state.items[*index]).collect()},cx)
+            },
+            ContentRow::PreviousUndo=>rake::view! {
+                <div class="flex-row items-center gap-2 mx-4 my-2 p-2 rounded" style={|s|s.bg(rake::theme::current::<Theme>().inset)}>
+                    <p class="flex-1" style={|s|s.text_size(px(11.5)).text_color(rake::theme::current::<Theme>().muted)}>"A previous clean can be restored from Trash."</p>
+                    <button id="undo-previous" disabled={self.state.busy()} class="p-1" on:click={cx.listener(|_,_,_,cx|cx.emit(Intent::Undo))}>"Undo previous clean"</button>
+                </div>
+            }.into_any_element(),
+            ContentRow::Permission=>rake::view! {
+                <div class="flex-row items-center gap-2 mx-4 my-2 p-2 border rounded">
+                    <p wrap class="flex-1" style={|s|s.text_size(px(11.))}>"Some protected folders are hidden. Allow Full Disk Access to include them."</p>
+                    <button id="allow-disk-access" class="p-1 border rounded" on:click={cx.listener(|_,_,_,cx|cx.emit(Intent::AllowDiskAccess))}>"Allow"</button>
+                </div>
+            }.into_any_element(),
+            ContentRow::Empty=>rake::view! {
+                <p class="p-4" wrap style={|s|s.text_color(rake::theme::current::<Theme>().muted)}>{if self.state.busy() {"Looking for package caches and old build output…"} else {"No matching files on this disk. Select another disk or add an SSH host."}}</p>
+            }.into_any_element(),
+            ContentRow::Skipped(index)=>{
+                let skipped=&self.state.report.as_ref().expect("report row").skipped[index];
+                rake::view! {<p wrap class="px-4 py-2" style={|s|s.font_family("Geist Mono").text_size(px(11.)).text_color(rake::theme::current::<Theme>().muted)}>{format!("{} — {}",skipped.path.display(),skipped.reason)}</p>}.into_any_element()
+            },
+        };
+        gpui::div()
+            .id(SharedString::from(format!("virtual-{key}")))
+            .track_focus(&focus)
+            .role(gpui::accesskit::Role::ListItem)
+            .aria_position_in_set(index + 1)
+            .aria_size_of_set(self.rows.len())
+            .child(content)
+            .into_any_element()
     }
 
     fn icon(&self, name: &str, size: f32) -> gpui::AnyElement {
@@ -116,16 +266,14 @@ impl DiskView {
     fn checkbox(
         &self,
         id: String,
+        category: Category,
         label: String,
         ids: Vec<String>,
         selected: usize,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let theme = *rake::theme::current::<Theme>();
-        let color = ids
-            .first()
-            .and_then(|id| self.state.items.iter().find(|i| &i.id == id))
-            .map_or(theme.accent, |i| theme.category(i.category));
+        let color = theme.category(category);
         let on = selected != ids.len();
         let mixed = selected > 0 && on;
         rake::view! {
@@ -341,7 +489,7 @@ impl DiskView {
         };
         rake::view! {
             <div id={SharedString::from(format!("row-{}",item.id))} class="flex-row items-center gap-2" style={|s|s.pl(px(47.)).pr(px(16.)).h(px(28.)).bg(rake::theme::current::<Theme>().inset).text_size(px(12.))}>
-                {self.checkbox(format!("select-{}",item.id),format!("Select {}: {}",item.name,chip),row.items.iter().map(|i|i.id.clone()).collect(),selected,cx)}
+                {self.checkbox(format!("select-{}",item.id),item.category,format!("Select {}: {}",item.name,chip),row.items.iter().map(|i|i.id.clone()).collect(),selected,cx)}
                 <div class="relative" style={|s|s.w(px(26.)).h(px(24.)).flex_shrink_0()}>
                     {icon}
                     <span class="absolute" style={|s|s.bottom(px(-2.)).right(px(-2.)).text_size(px(7.)).font_weight(FontWeight::SEMIBOLD).bg(rake::theme::current::<Theme>().badge(language)).text_color(rake::theme::current::<Theme>().surface).border_1().border_color(rake::theme::current::<Theme>().surface).rounded(px(4.)).px(px(2.))}>{language}</span>
@@ -442,74 +590,72 @@ impl DiskView {
             .into_any_element()
     }
 
-    fn categories(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let mut rows = Vec::new();
-        for category in Category::ALL {
-            let items: Vec<_> = self
-                .state
-                .items
-                .iter()
-                .filter(|i| i.category == category)
-                .collect();
-            if items.is_empty() {
-                continue;
+    fn category(&self, category: Category, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let items: Vec<_> = self
+            .state
+            .items
+            .iter()
+            .filter(|i| i.category == category)
+            .collect();
+        let ids: Vec<_> = items.iter().map(|i| i.id.clone()).collect();
+        let selected = ids
+            .iter()
+            .filter(|id| self.state.selection.0.contains(*id))
+            .count();
+        let bytes = Bytes(items.iter().fold(0u64, |n, i| n.saturating_add(i.bytes.0)));
+        let expanded = self.expanded.contains(&category);
+        let tier = if items.iter().any(|i| i.tier == Tier::Review) {
+            Tier::Review
+        } else if items.iter().any(|i| i.tier == Tier::Rebuild) {
+            Tier::Rebuild
+        } else {
+            Tier::Safe
+        };
+        let (risk, risk_color) = if self.state.cleaning == Some(category) {
+            ("CLEANING", rake::theme::current::<Theme>().accent)
+        } else {
+            match tier {
+                Tier::Safe => ("SAFE", rake::theme::current::<Theme>().tier(Tier::Safe)),
+                Tier::Rebuild => (
+                    "REBUILD",
+                    rake::theme::current::<Theme>().tier(Tier::Rebuild),
+                ),
+                Tier::Review => ("REVIEW", rake::theme::current::<Theme>().tier(Tier::Review)),
             }
-            let ids: Vec<_> = items.iter().map(|i| i.id.clone()).collect();
-            let selected = ids
-                .iter()
-                .filter(|id| self.state.selection.0.contains(*id))
-                .count();
-            let bytes = Bytes(items.iter().fold(0u64, |n, i| n.saturating_add(i.bytes.0)));
-            let expanded = self.expanded.contains(&category);
-            let tier = if items.iter().any(|i| i.tier == Tier::Review) {
-                Tier::Review
-            } else if items.iter().any(|i| i.tier == Tier::Rebuild) {
-                Tier::Rebuild
-            } else {
-                Tier::Safe
-            };
-            let (risk, risk_color) = if self.state.cleaning == Some(category) {
-                ("CLEANING", rake::theme::current::<Theme>().accent)
-            } else {
-                match tier {
-                    Tier::Safe => ("SAFE", rake::theme::current::<Theme>().tier(Tier::Safe)),
-                    Tier::Rebuild => (
-                        "REBUILD",
-                        rake::theme::current::<Theme>().tier(Tier::Rebuild),
-                    ),
-                    Tier::Review => ("REVIEW", rake::theme::current::<Theme>().tier(Tier::Review)),
-                }
-            };
-            rows.push(rake::view! {
+        };
+        rake::view! {
                 <div id={SharedString::from(format!("category-{category:?}"))}>
                     <div class="flex-row items-center gap-2 px-4" style={|s|s.h(px(36.)).border_b_1().border_color(rake::theme::current::<Theme>().divider)}>
-                        {self.checkbox(format!("select-{category:?}"),format!("Select {}",category.label()),ids,selected,cx)}
+                        {self.checkbox(format!("select-{category:?}"),category,format!("Select {}",category.label()),ids,selected,cx)}
                         {self.icon(category.icon(),26.)}
                         <button id={SharedString::from(format!("expand-{category:?}"))} aria-label={format!("{} details",category.label())} aria-expanded={expanded} disabled={self.state.plan.is_some()} class="flex-1 min-w-0 flex-row items-center gap-2"
                             style={|s|s.h(px(34.)).justify_start().focus_visible(|s|s.border_1().border_color(rake::theme::current::<Theme>().accent).rounded(px(4.)))}
-                            on:click={cx.listener(move |this,_,_,cx|{if !this.expanded.insert(category) {this.expanded.remove(&category);}cx.notify();})}>
+                            on:click={cx.listener(move |this,_,_,cx|{this.toggle_category(category,cx);})}>
                             <p ellipsis style={|s|s.flex_shrink_0().font_weight(FontWeight::MEDIUM).text_size(px(13.5))}>{category.label()}</p>
                             <p ellipsis class="min-w-0" style={|s|s.text_color(rake::theme::current::<Theme>().muted).text_size(px(12.))}>{rdisk_rules::category_description(category)}</p>
                         </button>
                         <span style={|s|s.w(px(16.)).flex_shrink_0()}/>
                         <span style={move |s|s.w(px(54.)).flex_shrink_0().text_size(px(10.)).letter_spacing(px(0.7)).text_color(risk_color)}>{risk}</span>
                         <span style={|s|s.w(px(72.)).flex_shrink_0().font_family("Geist Mono").text_size(px(12.5)).text_align(gpui::TextAlign::Right)}>{bytes.to_string()}</span>
-                        <button id={SharedString::from(format!("chevron-{category:?}"))} aria-label={format!("Toggle {} details",category.label())} aria-expanded={expanded} disabled={self.state.plan.is_some()} style={|s|s.w(px(14.)).h(px(28.)).focus_visible(|s|s.border_1().border_color(rake::theme::current::<Theme>().accent))} on:click={cx.listener(move |this,_,_,cx|{if !this.expanded.insert(category) {this.expanded.remove(&category);}cx.notify();})}>{glyph(Glyph::Chevron(expanded),12.,rake::theme::current::<Theme>().muted)}</button>
+                        <button id={SharedString::from(format!("chevron-{category:?}"))} aria-label={format!("Toggle {} details",category.label())} aria-expanded={expanded} disabled={self.state.plan.is_some()} style={|s|s.w(px(14.)).h(px(28.)).focus_visible(|s|s.border_1().border_color(rake::theme::current::<Theme>().accent))} on:click={cx.listener(move |this,_,_,cx|{this.toggle_category(category,cx);})}>{glyph(Glyph::Chevron(expanded),12.,rake::theme::current::<Theme>().muted)}</button>
                     </div>
-                    if expanded { {gpui::div().flex().flex_col().children(project_rows(&items).iter().map(|row|self.item(row,cx)))} }
                 </div>
-            }.into_any_element());
-        }
-        gpui::div()
-            .flex()
-            .flex_col()
-            .children(rows)
-            .into_any_element()
+            }.into_any_element()
     }
 }
 
 impl Render for DiskView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // GPUI clears height hints on the first layout and whenever width changes.
+        // Restore estimates after that layout so unvisited rows remain scrollable.
+        cx.defer_in(window, |this, _, cx| {
+            let width = this.list.viewport_bounds().size.width;
+            if width != this.list_width {
+                this.list_width = width;
+                this.list = this.list.clone().with_uniform_item_height(px(28.));
+                cx.notify();
+            }
+        });
         let next_plan = self.state.plan.as_ref().map(|p| p.id.clone());
         if next_plan != self.sheet_plan {
             if next_plan.is_some() {
@@ -572,32 +718,22 @@ impl Render for DiskView {
                             <p style={|s|s.text_size(px(11.)).text_color(rake::theme::current::<Theme>().muted)}>"Mounted disks appear in the sidebar. Press Escape to close."</p>
                         </section>
                     }
-                    <div id="content" class="flex-1 overflow-y-scroll min-h-0">
-                        if self.state.undo_available && self.state.report.is_none() {
-                            <div class="flex-row items-center gap-2 mx-4 my-2 p-2 rounded" style={|s|s.bg(rake::theme::current::<Theme>().inset)}>
-                                <p class="flex-1" style={|s|s.text_size(px(11.5)).text_color(rake::theme::current::<Theme>().muted)}>"A previous clean can be restored from Trash."</p>
-                                <button id="undo-previous" disabled={busy} class="p-1" on:click={cx.listener(|_,_,_,cx|cx.emit(Intent::Undo))}>"Undo previous clean"</button>
-                            </div>
-                        }
-                        if self.state.needs_disk_access {
-                            <div class="flex-row items-center gap-2 mx-4 my-2 p-2 border rounded">
-                                <p wrap class="flex-1" style={|s|s.text_size(px(11.))}>"Some protected folders are hidden. Allow Full Disk Access to include them."</p>
-                                <button id="allow-disk-access" class="p-1 border rounded" on:click={cx.listener(|_,_,_,cx|cx.emit(Intent::AllowDiskAccess))}>"Allow"</button>
-                            </div>
-                        }
-                        {self.categories(cx)}
-                        if self.state.items.is_empty() {
-                            <p class="p-4" wrap style={|s|s.text_color(rake::theme::current::<Theme>().muted)}>{if busy {"Looking for package caches and old build output…"} else {"No matching files on this disk. Select another disk or add an SSH host."}}</p>
-                        }
-                        if let Some(report)=&self.state.report {
-                            <section class="p-4 gap-2">
-
-
-                                for (index,skipped) in report.skipped.iter().enumerate() {
-                                    <p id={SharedString::from(format!("skipped-{index}"))} wrap style={|s|s.font_family("Geist Mono").text_size(px(11.)).text_color(rake::theme::current::<Theme>().muted)}>{format!("{} — {}",skipped.path.display(),skipped.reason)}</p>
-                                }
-                            </section>
-                        }
+                    <div id="content" class="flex-1 min-h-0" focus={&self.list_focus} role={gpui::accesskit::Role::List} aria-label="Cleanable items"
+                        on:key-down={cx.listener(|this,event:&gpui::KeyDownEvent,window,cx| {
+                            if event.keystroke.modifiers.modified() {return;}
+                            let page=this.list.viewport_bounds().size.height.max(px(28.));
+                            match event.keystroke.key.as_str() {
+                                "up"=>this.list.scroll_by(px(-28.)),
+                                "down"=>this.list.scroll_by(px(28.)),
+                                "pageup"=>this.list.scroll_by(-page),
+                                "pagedown"=>this.list.scroll_by(page),
+                                "home"=>this.list.scroll_to_reveal_item(0),
+                                "end"=>this.list.scroll_to(gpui::ListOffset {item_ix:this.rows.len(),offset_in_item:px(0.)}),
+                                _=>return,
+                            }
+                            window.prevent_default();cx.stop_propagation();cx.notify();
+                        })}>
+                        {gpui::list(self.list.clone(),cx.processor(|this,index,window,cx|this.render_row(index,window,cx))).w_full().h_full()}
                     </div>
 
                 </section>
@@ -616,3 +752,7 @@ impl Render for Hint {
 fn tooltip(text: String) -> impl Fn(&mut Window, &mut gpui::App) -> gpui::AnyView {
     move |_, cx| cx.new(|_| Hint(text.clone())).into()
 }
+
+#[cfg(test)]
+#[path = "view_tests.rs"]
+mod tests;

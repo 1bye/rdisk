@@ -1,0 +1,100 @@
+{
+  "date": "2026-11-12",
+  "baseline_commit": "1b6e548",
+  "native_build": "release optimized",
+  "native_fixture": {
+    "generated_rust_projects": 1500,
+    "items": 1511,
+    "scanned_seconds": [
+      0.85,
+      0.65
+    ],
+    "wheel_pages": 51,
+    "deep_visible_project": 680,
+    "memory_initial_reported": "80.2M",
+    "memory_after_traversal_reported": "80.9M",
+    "memory_peak_reported": "88.0M",
+    "icons": "single 44x44 PNG; 512 IDs max; 32 KiB per payload max"
+  },
+  "regressions": {
+    "synthetic_items": 5000,
+    "constructed_rows_per_viewport_max_exclusive": 64,
+    "deep_row": 4000,
+    "wheel_dispatch": true,
+    "selection_anchor_and_focus": true,
+    "resize": "740x420",
+    "home_end_with_mixed_row_heights": true,
+    "native_end_verified_last_category": "Installers"
+  },
+  "checks": {
+    "workspace_check_script": "pass",
+    "tests": 34,
+    "optimized_bundle": "pass"
+  },
+  "limits": [
+    "No presented FPS or GPU timing measured",
+    "Native memory checks use a different data set from the original real-home profile",
+    "VoiceOver, high contrast, enlarged text, live SSH and external hardware not exercised"
+  ],
+  "headless_scroll_cycles": {
+    "baseline": {
+      "items": 1250,
+      "cycles": 20,
+      "median_ms": 4765.928,
+      "min_ms": 4614.033,
+      "max_ms": 8572.302,
+      "item_constructions": [
+        3750,
+        3750,
+        3750,
+        3750,
+        3750,
+        3750,
+        3750,
+        3750,
+        3750,
+        3750,
+        3750,
+        3750,
+        3750,
+        3750,
+        3750,
+        3750,
+        3750,
+        3750,
+        3750,
+        3750
+      ]
+    },
+    "current": {
+      "items": 1250,
+      "cycles": 20,
+      "median_ms": 39.657,
+      "min_ms": 37.873,
+      "max_ms": 42.378,
+      "item_constructions": [
+        48,
+        50,
+        50,
+        50,
+        50,
+        50,
+        50,
+        50,
+        50,
+        50,
+        50,
+        50,
+        50,
+        50,
+        50,
+        50,
+        50,
+        50,
+        50,
+        50
+      ]
+    }
+  },
+  "headless_measurement_note": "Debug builds; input + executor drain + forced draw can produce multiple redraws per cycle. One baseline cycle included a short read-only debugger attach; median reported. No FPS or GPU timing."
+}

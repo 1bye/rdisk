@@ -1,6 +1,7 @@
 //! Filesystem-free disk cleaner views: application snapshots in, typed intents out.
 
 mod glyph;
+mod icon_cache;
 mod modal;
 mod presentation;
 mod theme;
@@ -79,6 +80,8 @@ impl State {
 /// User requests handled by the application, never by filesystem code in the view.
 #[derive(Clone, Debug)]
 pub enum Intent {
+    /// Resolve small native icons for currently rendered local item identifiers.
+    LoadIcons(Vec<String>),
     /// Select a disk and start a fresh scan.
     Scan {
         /// Host identity.

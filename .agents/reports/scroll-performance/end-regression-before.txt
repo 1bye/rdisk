@@ -1,0 +1,19 @@
+   Compiling rdisk-ui v0.1.0 (~/Documents/GitHub/rdisk/crates/rdisk-ui)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 4.80s
+     Running unittests src/lib.rs (target/debug/deps/rdisk_ui-c2aab22d51ebd740)
+
+running 1 test
+
+thread 'view::tests::large_list_only_builds_the_viewport_and_preserves_its_anchor' (9337080) panicked at crates/rdisk-ui/src/view_tests.rs:176:9:
+End must fully reveal a final category header
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test view::tests::large_list_only_builds_the_viewport_and_preserves_its_anchor ... FAILED
+
+failures:
+
+failures:
+    view::tests::large_list_only_builds_the_viewport_and_preserves_its_anchor
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 4 filtered out; finished in 0.55s
+
+error: test failed, to rerun pass `-p rdisk-ui --lib`

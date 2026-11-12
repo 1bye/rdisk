@@ -1,0 +1,9 @@
+   Compiling rdisk-scroll-current v0.1.0 (/var/folders/5t/bqh46hdx6ybd61mnfjk2dkmm0000gn/T/rdisk-scroll-compare-vpxi77on/current)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 5.97s
+     Running unittests crates/rdisk-ui/src/lib.rs (target/debug/deps/rdisk_scroll_current-676464325d9d0f3f)
+
+running 1 test
+BENCH kind=current items=1250 frames=20 median_ms=39.657 min_ms=37.873 max_ms=42.378 counts=[48, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50]
+test view::tests::scroll_layout_comparison ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 1.29s

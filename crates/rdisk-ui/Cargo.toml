@@ -13,3 +13,6 @@ workspace = true
 rdisk-model = { path = "../rdisk-model" }
 rdisk-rules = { path = "../rdisk-rules" }
 rake = { workspace = true, features = ["experimental-view"] }
+
+[dev-dependencies]
+rake = { workspace = true, features = ["view-test-support"] }
