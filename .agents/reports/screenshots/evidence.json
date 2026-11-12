@@ -1,0 +1,32 @@
+{
+  "date": "2026-11-12",
+  "tests_passed": 30,
+  "fixture_only": true,
+  "fake_ssh_size_scale": 100000,
+  "native_window_points": [
+    860,
+    560
+  ],
+  "captured_pixels": [
+    1720,
+    1120
+  ],
+  "clean_completed": 9,
+  "clean_skipped": 1,
+  "skip_reason": "skipped, in use by a running process",
+  "undo_restored": 8,
+  "review_files_preserved": true,
+  "idle_quit_seconds": 0.094,
+  "quit_during_delayed_scan_seconds": 0.158,
+  "final_idle_quit_seconds": 0.098,
+  "workspace_rust_version": "1.95",
+  "bundle_sha256": "494df077882b633ca76e52d5d00cc15d5c494618ac83e55ecbcba18f6f269626",
+  "screenshot_sha256": {
+    "cleaned-tools.png": "96964f458d9bfbef49d704b523f0c9040bdb14db2d34f47af5c19374d2236766",
+    "cleaned.png": "fe16f3224b64a9d769a2c05b5e6bdecf244836b74e5b5aceb640571123683fe2",
+    "plan-paths.png": "c35f7a07f652f8f2122e158a8375c7db881131d4271e6ec31a344f0a0941f65f",
+    "plan-sheet.png": "c35f7a07f652f8f2122e158a8375c7db881131d4271e6ec31a344f0a0941f65f",
+    "ready.png": "d899b74b378f82844d4c7aa9a2db9dee207162d976ffd01d0d28fc79e4348e5f",
+    "scanning.png": "8cd700f715c824e22863aa8c518d6748d4e1cb2e75e2e9a6045b4fd701e32b2b"
+  }
+}

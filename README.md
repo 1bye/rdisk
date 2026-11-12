@@ -99,6 +99,13 @@ This runs Rake's bundle tooling, includes the app icon and staged agents, and wr
 
 Only the last two crates depend on Rake/GPUI. Each milestone is recorded in `.agents/reports/`. The approved handoff is saved in `.agents/plans/rdisk-handoff.md`.
 
+Layout A uses title-row status/actions, a width-fitting cell strip, grouped project
+outputs, and a modal plan sheet. Native fixture captures and remaining fidelity
+differences are recorded in [.agents/reports/07-ui-fidelity.md](.agents/reports/07-ui-fidelity.md).
+After building the bundle and agent, `python3 scripts/ui-fixture.py` launches a
+disposable visual fixture; enter `fixture-host` in its SSH field. Its fake transport
+scales displayed sizes for visual testing and never contacts a network host.
+
 Static Kubai icons are vendored from `kubai-icons-static@0.7.0` under that package's MIT license. Geist and Geist Mono are vendored under the SIL Open Font License. Licenses are beside the assets; runtime rendering makes no asset network requests.
 
 ## Workflow
