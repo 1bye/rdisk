@@ -85,8 +85,20 @@ pub(crate) fn register() -> Result<Commands, CommandError> {
     commands.register::<Scan, _, _>(|args, context| async move {
         let backend = backend(&context)?;
         blocking::unblock(move || {
-            let host = backend.snapshot().host;
-            let name = args.volume.display().to_string();
+            let snapshot = backend.snapshot();
+            let host = snapshot.host;
+            let name = snapshot
+                .hosts
+                .get(&host)
+                .and_then(|host| {
+                    host.volumes
+                        .iter()
+                        .find(|volume| volume.mount == args.volume)
+                })
+                .map_or_else(
+                    || args.volume.display().to_string(),
+                    |volume| volume.name.clone(),
+                );
             backend.scan(host, args.volume, name)?;
             Ok::<_, std::io::Error>(backend.snapshot().items)
         })
