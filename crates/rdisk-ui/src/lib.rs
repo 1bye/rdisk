@@ -1,9 +1,11 @@
 //! Filesystem-free disk cleaner views: application snapshots in, typed intents out.
 
+mod glyph;
+mod theme;
 mod view;
+pub use theme::Theme;
 pub use view::DiskView;
 
-use rake::gpui;
 use rdisk_model::{CleanPlan, CleanReport, Item, Machine, Selection, Skipped, Volume};
 use std::{collections::BTreeMap, path::PathBuf};
 
@@ -105,39 +107,4 @@ pub enum Intent {
     Connect(String),
     /// Open the OS Full Disk Access preferences.
     AllowDiskAccess,
-}
-
-/// Light theme tokens, installed through Rake's ambient theme helpers.
-#[derive(Clone, rake::Theme)]
-pub struct Theme {
-    /// Main window surface.
-    pub surface: gpui::Rgba,
-    /// Sidebar surface.
-    pub sidebar: gpui::Rgba,
-    /// Expanded item surface.
-    pub inset: gpui::Rgba,
-    /// Main text.
-    pub ink: gpui::Rgba,
-    /// Secondary text.
-    pub muted: gpui::Rgba,
-    /// Dividers and selected-card borders.
-    pub border: gpui::Rgba,
-    /// The single primary action color.
-    pub accent: gpui::Rgba,
-}
-
-rake::theme!(Theme);
-
-impl Default for Theme {
-    fn default() -> Self {
-        Self {
-            surface: gpui::rgb(0xFFFFFF),
-            sidebar: gpui::rgb(0xF6F6F8),
-            inset: gpui::rgb(0xFBFBFC),
-            ink: gpui::rgb(0x242429),
-            muted: gpui::rgb(0x777781),
-            border: gpui::rgb(0xECECEF),
-            accent: gpui::rgb(0x6D4ED8),
-        }
-    }
 }
