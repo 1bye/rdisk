@@ -23,6 +23,10 @@ pub struct DiskView {
     host_focus: gpui::FocusHandle,
     icons: BTreeMap<&'static str, Arc<Image>>,
     file_icons: BTreeMap<String, Arc<Image>>,
+    clean_focus: gpui::FocusHandle,
+    sheet_focus: [gpui::FocusHandle; 5],
+    sheet_plan: Option<String>,
+    plan_groups: BTreeSet<usize>,
 }
 
 impl EventEmitter<Intent> for DiskView {}
@@ -74,6 +78,10 @@ impl DiskView {
                 })
                 .collect(),
             file_icons: BTreeMap::new(),
+            clean_focus: cx.focus_handle(),
+            sheet_focus: std::array::from_fn(|_| cx.focus_handle()),
+            sheet_plan: None,
+            plan_groups: BTreeSet::from([1]),
         }
     }
 
@@ -121,7 +129,7 @@ impl DiskView {
         let on = selected != ids.len();
         let mixed = selected > 0 && on;
         rake::view! {
-            <button id={SharedString::from(id)} aria-label={label} disabled={self.state.busy() || ids.is_empty()}
+            <button id={SharedString::from(id)} aria-label={label} disabled={self.state.busy() || self.state.plan.is_some() || ids.is_empty()}
                 role={gpui::accesskit::Role::CheckBox}
                 style={move |s|s.w(px(23.)).h(px(28.)).items_center().justify_center().aria_toggled(if mixed {gpui::accesskit::Toggled::Mixed} else if selected>0 {gpui::accesskit::Toggled::True} else {gpui::accesskit::Toggled::False}).focus_visible(|s|s.border_1().border_color(theme.accent).rounded(px(4.)))}
                 on:click={cx.listener(move |_,_,_,cx|cx.emit(Intent::Select {ids:ids.clone(),on}))}>
@@ -156,7 +164,7 @@ impl DiskView {
                 };
                 let color = theme.medium(volume.kind);
                 disks.push(rake::view! {
-                    <button id={SharedString::from(format!("disk-{host_id}-{index}"))} aria-label={format!("Scan {}",volume.name)} disabled={self.state.busy()}
+                    <button id={SharedString::from(format!("disk-{host_id}-{index}"))} aria-label={format!("Scan {}",volume.name)} disabled={self.state.busy() || self.state.plan.is_some()}
                         style={move |s|s.w_full().flex_row().gap(px(8.)).pt(px(4.)).pr(px(9.)).pb(px(4.)).pl(px(4.)).rounded(px(10.)).border_1().border_color(if selected {theme.card_border} else {theme.sidebar}).bg(if selected {theme.surface} else {theme.sidebar}).aria_selected(selected).shadow(if selected {vec![gpui::BoxShadow {inset:false,color:gpui::rgb_to_hsla(theme.scrim.opacity(0.15)),offset:gpui::point(px(0.),px(1.)),blur_radius:px(2.),spread_radius:px(0.)}]} else {vec![]}).focus_visible(|s|s.border_color(theme.accent))}
                         on:click={cx.listener(move |_,_,_,cx|cx.emit(Intent::Scan {host:host_id.clone(),root:root.clone(),name:name.clone()}))}>
                         <div class="relative" style={|s|s.w(px(26.)).h(px(34.)).flex_shrink_0().justify_center()}>
@@ -192,7 +200,7 @@ impl DiskView {
                     <button id="hide-sidebar" aria-label="Hide sidebar" style={|s|s.w(px(24.)).h(px(24.)).rounded(px(4.)).focus_visible(|s|s.border_1().border_color(theme.accent))} on:click={cx.listener(|this,_,_,cx|{this.sidebar=false;cx.notify();})}>{glyph(Glyph::Sidebar,16.,theme.muted)}</button>
                 </header>
                 <div id="machine-list" class="flex-1 overflow-y-scroll px-4 gap-4">{gpui::div().flex().flex_col().gap(px(16.)).children(groups)}</div>
-                <button id="add-host" disabled={self.state.busy()} class="m-4 p-2 rounded-md border hover:opacity-70" style={|s|s.border_dashed().border_color(theme.control_border).flex_row().gap(px(6.)).text_size(px(11.5)).focus_visible(|s|s.border_color(theme.accent))} aria-label="Add disk or SSH host"
+                <button id="add-host" disabled={self.state.busy() || self.state.plan.is_some()} class="m-4 p-2 rounded-md border hover:opacity-70" style={|s|s.border_dashed().border_color(theme.control_border).flex_row().gap(px(6.)).text_size(px(11.5)).focus_visible(|s|s.border_color(theme.accent))} aria-label="Add disk or SSH host"
                     on:click={cx.listener(|this,_,window,cx|{this.connecting= !this.connecting;this.host_focus.focus(window,cx);cx.notify();})}>{glyph(Glyph::Plus,14.,theme.muted)}"Add disk or SSH host"</button>
             </aside>
         }.into_any_element()
@@ -200,6 +208,27 @@ impl DiskView {
 
     fn cell_bar(&self, width: f32) -> gpui::AnyElement {
         let theme = *rake::theme::current::<Theme>();
+        if let Some(report) = &self.state.report
+            && !report.restored
+        {
+            let total = report.freed.0.saturating_add(report.trashed.0);
+            let ratio = if total == 0 {
+                0.
+            } else {
+                report.freed.0 as f32 / total as f32
+            };
+            return rake::view! {
+                <section class="px-4 pt-4 pb-2 gap-2" aria-label="Cleaned space and recoverable Trash">
+                    <div class="w-full" style={|s|s.h(px(30.)).rounded(px(4.)).overflow_hidden().bg(theme.chip)}>
+                        <div style={move |s|s.h_full().w(gpui::relative(ratio)).rounded(px(4.)).bg(theme.success)}/>
+                    </div>
+                    <div class="flex-row items-center gap-2" style={|s|s.text_size(px(11.5))}>
+                        <span style={|s|s.w(px(8.)).h(px(8.)).rounded(px(3.)).bg(theme.success)}/><span>"Freed by tools"</span><span style={|s|s.font_family("Geist Mono")}>{report.freed.to_string()}</span>
+                        <span style={|s|s.w(px(8.)).h(px(8.)).rounded(px(3.)).bg(theme.chip)}/><span>"In Trash"</span><span style={|s|s.font_family("Geist Mono")}>{report.trashed.to_string()}</span>
+                    </div>
+                </section>
+            }.into_any_element();
+        }
         let totals = Category::ALL.map(|category| {
             self.state
                 .items
@@ -312,6 +341,79 @@ impl DiskView {
         }.into_any_element()
     }
 
+    fn plan_sheet(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let Some(plan) = &self.state.plan else {
+            return gpui::div().into_any_element();
+        };
+        let theme = *rake::theme::current::<Theme>();
+        let mut groups = Vec::new();
+        for (index, tier) in [Tier::Safe, Tier::Rebuild, Tier::Review]
+            .into_iter()
+            .enumerate()
+        {
+            let items: Vec<_> = plan.items.iter().filter(|i| i.tier == tier).collect();
+            let total = Bytes(items.iter().fold(0u64, |n, i| n.saturating_add(i.bytes.0)));
+            let expanded = self.plan_groups.contains(&index);
+            let label = match tier {
+                Tier::Safe => "Safe",
+                Tier::Rebuild => "Rebuild",
+                Tier::Review => "Review",
+            };
+            groups.push(rake::view! {
+                <section id={SharedString::from(format!("plan-tier-{index}"))}>
+                    <button id={SharedString::from(format!("plan-expand-{index}"))} focus={&self.sheet_focus[index]} aria-label={format!("{label} paths")} aria-expanded={expanded}
+                        style={move |s|s.w_full().h(px(36.)).flex_row().justify_start().gap(px(8.)).border_b_1().border_color(theme.divider).focus_visible(|s|s.bg(theme.inset))}
+                        on:click={cx.listener(move |this,_,_,cx|{if !this.plan_groups.insert(index) {this.plan_groups.remove(&index);}cx.notify();})}>
+                        {glyph(Glyph::Chevron(expanded),12.,theme.muted)}
+                        <span class="flex-1" style={move |s|s.font_weight(FontWeight::MEDIUM).text_color(theme.tier(tier))}>{label}</span>
+                        <span style={|s|s.font_family("Geist Mono").text_size(px(12.5))}>{total.to_string()}</span>
+                    </button>
+                    if expanded {
+                        for item in items {
+                            <div id={SharedString::from(format!("plan-path-{}",item.id))} class="gap-1 py-2" style={|s|s.border_b_1().border_color(theme.divider)}>
+                                <p wrap style={|s|s.font_family("Geist Mono").text_size(px(11.5))}>{item.path.display().to_string()}</p>
+                                <p style={|s|s.text_size(px(11.)).text_color(theme.muted)}>{format!("{} · {}",item.bytes,if matches!(item.action,CleanAction::Trash) {"Move to Trash"} else {"Permanent tool cleaner"})}</p>
+                            </div>
+                        }
+                    }
+                </section>
+            }.into_any_element());
+        }
+        let id = plan.id.clone();
+        rake::view! {
+            <div id="plan-backdrop" class="absolute inset-0 items-center" style={|s|s.pt(px(52.)).pb(px(16.)).bg(theme.scrim).occlude()}
+                on:mouse-down={cx.listener(|_,_,_,cx|cx.stop_propagation())}>
+                <section id="clean-plan-sheet" role={gpui::accesskit::Role::Dialog} aria-label="Review clean plan"
+                    style={|s|s.w(px(560.)).max_w(gpui::relative(0.94)).max_h_full().p(px(16.)).gap(px(12.)).rounded(px(12.)).border_1().border_color(theme.card_border).bg(theme.surface).text_color(theme.ink).font_family("Geist").text_size(px(13.)).font_weight(FontWeight::NORMAL).shadow_lg()}
+                    on:key-down={cx.listener(|this,event:&gpui::KeyDownEvent,window,cx| {
+                        match event.keystroke.key.as_str() {
+                            "escape"=>cx.emit(Intent::DismissPlan),
+                            "tab"=>{
+                                let current=this.sheet_focus.iter().position(|f|f.is_focused(window)).unwrap_or(3);
+                                let next=(current+if event.keystroke.modifiers.shift {4} else {1})%5;
+                                this.sheet_focus[next].focus(window,cx);
+                            },
+                            _=>return,
+                        }
+                        window.prevent_default();cx.stop_propagation();
+                    })}>
+                    <header class="flex-row items-center gap-2">
+                        <p class="flex-1" style={|s|s.font_weight(FontWeight::MEDIUM).text_size(px(15.))}>"Review clean plan"</p>
+                        <p style={|s|s.font_family("Geist Mono").text_size(px(12.5))}>{plan.bytes.to_string()}</p>
+                    </header>
+                    <p wrap style={|s|s.text_size(px(12.)).text_color(theme.muted)}>"Only these paths will be cleaned. Trash moves can be undone; tool cleaners are permanent."</p>
+                    <div id="plan-paths" class="min-h-0 overflow-y-scroll" style={|s|s.max_h(px(300.))}>{gpui::div().flex().flex_col().children(groups)}</div>
+                    <div class="flex-row items-center justify-end gap-2">
+                        <button id="dismiss-plan" focus={&self.sheet_focus[3]} style={|s|s.h(px(30.)).px(px(12.)).rounded(px(8.)).border_1().border_color(theme.control_border).focus_visible(|s|s.border_color(theme.accent))}
+                            on:click={cx.listener(|_,_,_,cx|cx.emit(Intent::DismissPlan))}>"Cancel"</button>
+                        <button id="confirm-clean" focus={&self.sheet_focus[4]} disabled={self.state.busy()} style={|s|s.h(px(30.)).px(px(12.)).rounded(px(8.)).bg(theme.accent).text_color(theme.surface).font_weight(FontWeight::MEDIUM).focus_visible(|s|s.border_2().border_color(theme.focus))}
+                            on:click={cx.listener(move |_,_,_,cx|cx.emit(Intent::Clean(id.clone())))}>"Confirm Clean"</button>
+                    </div>
+                </section>
+            </div>
+        }.into_any_element()
+    }
+
     fn categories(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let mut rows = Vec::new();
         for category in Category::ALL {
@@ -355,7 +457,7 @@ impl DiskView {
                     <div class="flex-row items-center gap-2 px-4" style={|s|s.h(px(36.)).border_b_1().border_color(rake::theme::current::<Theme>().divider)}>
                         {self.checkbox(format!("select-{category:?}"),format!("Select {}",category.label()),ids,selected,cx)}
                         {self.icon(category.icon(),26.)}
-                        <button id={SharedString::from(format!("expand-{category:?}"))} aria-label={format!("{} details",category.label())} aria-expanded={expanded} class="flex-1 min-w-0 flex-row items-center gap-2"
+                        <button id={SharedString::from(format!("expand-{category:?}"))} aria-label={format!("{} details",category.label())} aria-expanded={expanded} disabled={self.state.plan.is_some()} class="flex-1 min-w-0 flex-row items-center gap-2"
                             style={|s|s.h(px(34.)).justify_start().focus_visible(|s|s.border_1().border_color(rake::theme::current::<Theme>().accent).rounded(px(4.)))}
                             on:click={cx.listener(move |this,_,_,cx|{if !this.expanded.insert(category) {this.expanded.remove(&category);}cx.notify();})}>
                             <p ellipsis style={|s|s.font_weight(FontWeight::MEDIUM).text_size(px(13.5))}>{category.label()}</p>
@@ -364,7 +466,7 @@ impl DiskView {
                         <span style={|s|s.w(px(24.))}/>
                         <span style={move |s|s.w(px(54.)).text_size(px(10.)).letter_spacing(px(0.7)).text_color(risk_color)}>{risk}</span>
                         <span style={|s|s.w(px(72.)).font_family("Geist Mono").text_size(px(12.5)).text_align(gpui::TextAlign::Right)}>{bytes.to_string()}</span>
-                        <button id={SharedString::from(format!("chevron-{category:?}"))} aria-label={format!("Toggle {} details",category.label())} aria-expanded={expanded} style={|s|s.w(px(14.)).h(px(28.)).focus_visible(|s|s.border_1().border_color(rake::theme::current::<Theme>().accent))} on:click={cx.listener(move |this,_,_,cx|{if !this.expanded.insert(category) {this.expanded.remove(&category);}cx.notify();})}>{glyph(Glyph::Chevron(expanded),12.,rake::theme::current::<Theme>().muted)}</button>
+                        <button id={SharedString::from(format!("chevron-{category:?}"))} aria-label={format!("Toggle {} details",category.label())} aria-expanded={expanded} disabled={self.state.plan.is_some()} style={|s|s.w(px(14.)).h(px(28.)).focus_visible(|s|s.border_1().border_color(rake::theme::current::<Theme>().accent))} on:click={cx.listener(move |this,_,_,cx|{if !this.expanded.insert(category) {this.expanded.remove(&category);}cx.notify();})}>{glyph(Glyph::Chevron(expanded),12.,rake::theme::current::<Theme>().muted)}</button>
                     </div>
                     if expanded { {gpui::div().flex().flex_col().children(project_rows(&items).iter().map(|row|self.item(row,cx)))} }
                 </div>
@@ -380,9 +482,17 @@ impl DiskView {
 
 impl Render for DiskView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let next_plan = self.state.plan.as_ref().map(|p| p.id.clone());
+        if next_plan != self.sheet_plan {
+            if next_plan.is_some() {
+                self.sheet_focus[3].focus(window, cx);
+            } else if self.sheet_plan.is_some() {
+                self.clean_focus.focus(window, cx);
+            }
+            self.sheet_plan = next_plan;
+        }
         let busy = self.state.busy();
         let chosen = self.state.selection.bytes(&self.state.items);
-        let plan_id = self.state.plan.as_ref().map(|p| p.id.clone());
         let status = match self.state.phase {
             Phase::Scanning => "Scanning…",
             Phase::Cleaning => "Cleaning…",
@@ -392,22 +502,25 @@ impl Render for DiskView {
             Phase::Ready => "Ready to clean",
         };
         rake::view! {
-            <main id="rdisk" class="size-full flex-row" tab-navigation style={|s|s.bg(rake::theme::current::<Theme>().surface).text_color(rake::theme::current::<Theme>().ink).font_family("Geist").text_size(px(13.)).font_weight(FontWeight::NORMAL)}>
+            <main id="rdisk" class="size-full flex-row relative" tab-navigation style={|s|s.bg(rake::theme::current::<Theme>().surface).text_color(rake::theme::current::<Theme>().ink).font_family("Geist").text_size(px(13.)).font_weight(FontWeight::NORMAL)}>
                 if self.sidebar { {self.sidebar(cx)} }
                 <section class="flex-1 min-w-0">
                     <header class="flex-row items-center px-4 gap-2" style={|s|s.h(px(52.)).flex_shrink_0()}>
                         if !self.sidebar {<button id="show-sidebar" aria-label="Show sidebar" class="px-2" on:click={cx.listener(|this,_,_,cx|{this.sidebar=true;cx.notify();})}>{glyph(Glyph::Sidebar,16.,rake::theme::current::<Theme>().muted)}</button>}
                         <p ellipsis class="flex-1" style={|s|s.text_size(px(15.)).font_weight(FontWeight::MEDIUM)}>{self.state.disk_name.clone()}</p>
-                        <p ellipsis style={|s|s.max_w(px(190.)).text_size(px(11.)).text_color(rake::theme::current::<Theme>().muted)}>{if self.state.message.is_empty() {status.to_owned()} else {self.state.message.clone()}}</p>
+                        <p ellipsis style={|s|s.max_w(px(190.)).text_size(px(11.)).text_color(rake::theme::current::<Theme>().muted)}>{if let Some(report)=&self.state.report {if report.restored {format!("Restored {} items",report.completed.len())} else {format!("{} freed · {} in Trash",report.freed,report.trashed)}} else if self.state.message.is_empty() {status.to_owned()} else {self.state.message.clone()}}</p>
                         if self.state.phase==Phase::Scanning {<button id="cancel-scan" class="p-1" on:click={cx.listener(|_,_,_,cx|cx.emit(Intent::Cancel))}>"Cancel"</button>}
-                        if !busy && !self.state.root.as_os_str().is_empty() {
+                        if self.state.report.as_ref().is_some_and(|r|r.undo_available) {
+                            <button id="undo" disabled={busy} style={|s|s.text_size(px(11.5)).p(px(4.))} on:click={cx.listener(|_,_,_,cx|cx.emit(Intent::Undo))}>"Undo"</button>
+                        }
+                        if !busy && self.state.plan.is_none() && !self.state.root.as_os_str().is_empty() {
                             <button id="rescan" class="p-1" style={|s|s.text_size(px(11.5))} on:click={cx.listener(|this,_,_,cx|cx.emit(Intent::Scan {host:this.state.host.clone(),root:this.state.root.clone(),name:this.state.disk_name.clone()}))}>"Rescan"</button>
                         }
-                        <button id="clean" aria-label={if plan_id.is_some() {"Confirm the reviewed clean plan"} else {"Review clean plan"}}
-                            disabled={busy || self.state.selection.0.is_empty()}
+                        <button id="clean" focus={&self.clean_focus} aria-label="Review clean plan"
+                            disabled={busy || self.state.plan.is_some() || self.state.selection.0.is_empty()}
                             style={|s|s.h(px(30.)).px(px(12.)).rounded(px(8.)).bg(rake::theme::current::<Theme>().accent).text_color(rake::theme::current::<Theme>().surface).font_weight(FontWeight::MEDIUM).focus_visible(|s|s.border_2().border_color(rake::theme::current::<Theme>().focus))}
-                            on:click={cx.listener(move |_,_,_,cx|cx.emit(if let Some(id)=&plan_id {Intent::Clean(id.clone())} else {Intent::Plan}))}>
-                            {format!("{} {}",if self.state.plan.is_some() {"Confirm Clean"} else {"Clean"},chosen)}
+                            on:click={cx.listener(move |_,_,_,cx|cx.emit(Intent::Plan))}>
+                            {format!("Clean {chosen}")}
                         </button>
                     </header>
                     {self.cell_bar((f32::from(window.viewport_size().width)-if self.sidebar {216.} else {0.}-32.).max(1.))}
@@ -444,15 +557,6 @@ impl Render for DiskView {
                                 <button id="allow-disk-access" class="p-1 border rounded" on:click={cx.listener(|_,_,_,cx|cx.emit(Intent::AllowDiskAccess))}>"Allow"</button>
                             </div>
                         }
-                        if let Some(plan)=&self.state.plan {
-                            <section class="mx-4 my-2 p-2 border rounded gap-1" aria-label="Review exact clean plan">
-                                <p wrap>"Review these exact paths, then press Confirm Clean. Trash moves can be undone; tool cleaners cannot."</p>
-                                for (index,item) in plan.items.iter().enumerate() {
-                                    <p id={SharedString::from(format!("plan-{index}"))} wrap style={|s|s.font_family("Geist Mono").text_size(px(10.5))}>{format!("{} · {} · {}",item.path.display(),item.bytes,if matches!(item.action,CleanAction::Trash) {"Trash"} else {"Tool cleaner (permanent)"})}</p>
-                                }
-                                <button id="dismiss-plan" class="p-1 border rounded" on:click={cx.listener(|_,_,_,cx|cx.emit(Intent::DismissPlan))}>"Cancel plan"</button>
-                            </section>
-                        }
                         {self.categories(cx)}
                         if self.state.items.is_empty() {
                             <p class="p-4" wrap style={|s|s.text_color(rake::theme::current::<Theme>().muted)}>{if busy {"Looking for package caches and old build output…"} else {"No matching files on this disk. Select another disk or add an SSH host."}}</p>
@@ -460,7 +564,7 @@ impl Render for DiskView {
                         if let Some(report)=&self.state.report {
                             <section class="p-4 gap-2">
                                 <p wrap>{if report.restored {format!("Restored {} items from Trash. Rescan to update the list.",report.completed.len())} else {format!("{} moved to Trash · {} freed by tools",report.trashed,report.freed)}}</p>
-                                if report.undo_available {<button id="undo" disabled={busy} class="p-2 border rounded" on:click={cx.listener(|_,_,_,cx|cx.emit(Intent::Undo))}>"Undo Trash moves"</button>}
+
                                 for (index,skipped) in report.skipped.iter().enumerate() {
                                     <p id={SharedString::from(format!("skipped-{index}"))} wrap style={|s|s.text_size(px(11.)).text_color(rake::theme::current::<Theme>().muted)}>{format!("{} — {}",skipped.path.display(),skipped.reason)}</p>
                                 }
@@ -469,6 +573,7 @@ impl Render for DiskView {
                     </div>
 
                 </section>
+                if self.state.plan.is_some() { {self.plan_sheet(cx)} }
             </main>
         }
     }
