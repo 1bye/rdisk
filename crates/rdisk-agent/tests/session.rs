@@ -107,3 +107,70 @@ fn wire_roundtrips_and_rejects_unrecognized_clean_arguments() {
         .is_err()
     );
 }
+
+#[test]
+fn idle_refresh_preserves_selection_and_emits_no_redundant_results() {
+    let tree = tempfile::tempdir().expect("fixture");
+    let home = tree.path().join("home");
+    fs::create_dir_all(home.join(".npm/_cacache")).expect("cache");
+    fs::write(home.join(".npm/_cacache/data"), "data").expect("data");
+    let mut session = rdisk_agent::Session::new(
+        home.clone(),
+        tree.path().join("state"),
+        tree.path().join("trash"),
+    )
+    .expect("session");
+    session.configure(Some(home.join(".local/state/rdisk/scan.json")), None, None);
+    let first = call(
+        &mut session,
+        Request::Scan {
+            root: home,
+            stale_days: 30,
+        },
+    );
+    let id = first
+        .iter()
+        .find_map(|response| match response {
+            Response::Results(items) => items.first().map(|item| item.id.clone()),
+            _ => None,
+        })
+        .expect("item");
+    call(
+        &mut session,
+        Request::Selection {
+            ids: vec![id],
+            on: false,
+        },
+    );
+    // FSEvents may deliver pre-watch fixture creation late. Allow it to settle,
+    // but a cache-write loop can never sustain a quiet observation window.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut quiet_since = std::time::Instant::now();
+    loop {
+        let refresh = call(&mut session, Request::Refresh);
+        assert!(
+            !refresh
+                .iter()
+                .any(|response| matches!(response, Response::Error(_)))
+        );
+        if refresh
+            .iter()
+            .any(|response| !matches!(response, Response::Ready))
+        {
+            quiet_since = std::time::Instant::now();
+        }
+        if quiet_since.elapsed() >= std::time::Duration::from_millis(500) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "own writes kept triggering scans"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let plan = call(&mut session, Request::Plan);
+    assert!(
+        plan.iter()
+            .any(|response| matches!(response, Response::Plan(plan) if plan.items.is_empty()))
+    );
+}

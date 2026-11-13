@@ -20,8 +20,11 @@ pub fn command_output(
     cancellation: &Cancellation,
     timeout: Duration,
 ) -> io::Result<Output> {
-    let mut stdout = tempfile::tempfile()?;
-    let mut stderr = tempfile::tempfile()?;
+    // Keep internal spool writes in an owned namespace that live inventory watches
+    // can exclude. Otherwise Git probes themselves continually trigger rescans.
+    let spool = tempfile::Builder::new().prefix("rdisk-probe-").tempdir()?;
+    let mut stdout = tempfile::tempfile_in(spool.path())?;
+    let mut stderr = tempfile::tempfile_in(spool.path())?;
     const LIMIT: u64 = 4 * 1024 * 1024;
     let mut child = command
         .stdin(Stdio::null())

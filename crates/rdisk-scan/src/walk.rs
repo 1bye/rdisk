@@ -3,7 +3,13 @@
 use crate::Cancellation;
 use rdisk_model::{Bytes, Identity};
 use std::{
-    collections::HashMap, fs, io, os::unix::fs::MetadataExt, path::Path, process::Command,
+    collections::{BTreeMap, HashMap},
+    fs, io,
+    ops::ControlFlow,
+    os::unix::fs::MetadataExt,
+    path::Path,
+    process::Command,
+    sync::{Arc, Mutex, OnceLock},
     time::UNIX_EPOCH,
 };
 
@@ -25,76 +31,145 @@ pub fn identity(metadata: &fs::Metadata) -> Identity {
 /// # Errors
 /// Returns metadata, traversal, cancellation or unexpected-device errors.
 pub fn measure(path: &Path, cancellation: &Cancellation) -> io::Result<Bytes> {
-    let device = fs::symlink_metadata(path)?.dev();
-    let mut files = HashMap::<(u64, u64), (u64, u64, u64)>::new();
-    visit(path, cancellation, &mut |_, m| {
-        if m.dev() != device {
+    measure_profiled(path, cancellation, &crate::profile::Profile::new(false))
+}
+
+pub(crate) fn measure_profiled(
+    path: &Path,
+    cancellation: &Cancellation,
+    profile: &crate::profile::Profile,
+) -> io::Result<Bytes> {
+    let _span = profile.span(6, path);
+    let mut entries = 0;
+    let mut allocation = Allocation::new(fs::symlink_metadata(path)?.dev());
+    let result = visit(path, cancellation, &mut |_, metadata| {
+        entries += 1;
+        allocation.observe(metadata)?;
+        Ok(ControlFlow::Continue(()))
+    });
+    profile.entries(1, entries);
+    let _ = result?;
+    profile.entries(5, allocation.files.len() as u64);
+    Ok(allocation.bytes())
+}
+
+struct Allocation {
+    device: u64,
+    files: HashMap<(u64, u64), (u64, u64, u64)>,
+    single_bytes: u64,
+}
+
+impl Allocation {
+    fn new(device: u64) -> Self {
+        Self {
+            device,
+            files: HashMap::new(),
+            single_bytes: 0,
+        }
+    }
+
+    fn observe(&mut self, metadata: &fs::Metadata) -> io::Result<()> {
+        if metadata.dev() != self.device {
             return Err(io::Error::other(
                 "matched path contains a mounted filesystem",
             ));
         }
-        if m.is_file() {
-            let e = files.entry((m.dev(), m.ino())).or_insert((
-                m.blocks().saturating_mul(512),
-                m.nlink(),
-                0,
-            ));
-            e.2 += 1;
-        } else if !m.is_dir() && !m.file_type().is_symlink() {
+        if metadata.is_file() {
+            if metadata.nlink() == 1 {
+                self.single_bytes = self
+                    .single_bytes
+                    .saturating_add(metadata.blocks().saturating_mul(512));
+                return Ok(());
+            }
+            let entry = self
+                .files
+                .entry((metadata.dev(), metadata.ino()))
+                .or_insert((metadata.blocks().saturating_mul(512), metadata.nlink(), 0));
+            entry.2 += 1;
+        } else if !metadata.is_dir() && !metadata.file_type().is_symlink() {
             return Err(io::Error::other("matched path contains a special file"));
         }
         Ok(())
-    })?;
-    Ok(Bytes(
-        files
-            .into_values()
-            .filter(|(_, links, count)| count >= links)
-            .fold(0u64, |n, (bytes, _, _)| n.saturating_add(bytes)),
-    ))
+    }
+
+    fn bytes(self) -> Bytes {
+        Bytes(
+            self.files
+                .into_values()
+                .filter(|(_, links, count)| count >= links)
+                .fold(self.single_bytes, |n, (bytes, _, _)| {
+                    n.saturating_add(bytes)
+                }),
+        )
+    }
 }
 
-pub(crate) fn newest_activity(
+/// Reject fresh candidates immediately; older candidates share one age/allocation pass.
+pub(crate) fn aged_measure(
     path: &Path,
     cancellation: &Cancellation,
     include_accessed: bool,
-) -> io::Result<u64> {
+    now: u64,
+    age: u64,
+    profile: &crate::profile::Profile,
+) -> io::Result<Option<(u64, Bytes)>> {
+    let _span = profile.span(5, path);
+    let mut allocation = Allocation::new(fs::symlink_metadata(path)?.dev());
+    let mut entries = 0;
     let mut newest = 0;
-    visit(path, cancellation, &mut |_, m| {
-        newest = newest.max(
-            m.modified()?
+    let result = visit(path, cancellation, &mut |_, metadata| {
+        entries += 1;
+        let modified = metadata
+            .modified()?
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let accessed = if include_accessed {
+            metadata
+                .accessed()?
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
-                .as_secs(),
-        );
-        if include_accessed {
-            newest = newest.max(
-                m.accessed()?
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs(),
-            );
+                .as_secs()
+        } else {
+            0
+        };
+        newest = newest.max(modified).max(accessed);
+        if now.saturating_sub(newest) < age {
+            return Ok(ControlFlow::Break(()));
         }
-        Ok(())
-    })?;
-    Ok(newest)
+        allocation.observe(metadata)?;
+        Ok(ControlFlow::Continue(()))
+    });
+    profile.entries(3, entries);
+    match result? {
+        ControlFlow::Break(()) => Ok(None),
+        ControlFlow::Continue(()) => {
+            profile.entries(5, allocation.files.len() as u64);
+            Ok(Some((newest, allocation.bytes())))
+        }
+    }
 }
 
 fn visit(
     path: &Path,
     cancellation: &Cancellation,
-    emit: &mut impl FnMut(&Path, &fs::Metadata) -> io::Result<()>,
-) -> io::Result<()> {
+    emit: &mut impl FnMut(&Path, &fs::Metadata) -> io::Result<ControlFlow<()>>,
+) -> io::Result<ControlFlow<()>> {
     if cancellation.is_cancelled() {
         return Err(io::Error::new(io::ErrorKind::Interrupted, "scan cancelled"));
     }
     let metadata = fs::symlink_metadata(path)?;
-    emit(path, &metadata)?;
+    if emit(path, &metadata)?.is_break() {
+        return Ok(ControlFlow::Break(()));
+    }
     if metadata.is_dir() {
         for entry in fs::read_dir(path)? {
-            visit(&entry?.path(), cancellation, emit)?;
+            if visit(&entry?.path(), cancellation, emit)?.is_break() {
+                return Ok(ControlFlow::Break(()));
+            }
         }
     }
-    Ok(())
+    Ok(ControlFlow::Continue(()))
 }
 
 /// Reads the newest source timestamp and latest Git commit, excluding generated directories.
@@ -104,96 +179,261 @@ fn visit(
 /// # Errors
 /// Returns source-tree traversal or cancellation errors; unavailable Git is tolerated.
 pub fn project_activity(project: &Path, cancellation: &Cancellation) -> io::Result<Option<u64>> {
-    let mut newest = None;
-    source_activity(project, cancellation, &mut newest)?;
-    let output = if project.ancestors().any(|path| path.join(".git").exists()) {
-        crate::command_output(
-            Command::new("git")
-                .args([
-                    "--no-pager",
-                    "--no-optional-locks",
-                    "-c",
-                    "core.fsmonitor=false",
-                    "-C",
-                ])
-                .arg(project)
-                .args(["log", "-1", "--format=%ct"]),
-            cancellation,
-            std::time::Duration::from_secs(4),
-        )
-        .ok()
-    } else {
-        None
-    };
-    let commit = output.and_then(|o| {
-        String::from_utf8_lossy(&o.stdout)
-            .trim()
-            .parse::<u64>()
-            .ok()
-    });
-    if let Some(time) = commit {
-        newest = Some(newest.unwrap_or_default().max(time));
-    }
-    Ok(newest)
+    ActivityCache::default().project(project, cancellation, &crate::profile::Profile::new(false))
 }
 
-fn source_activity(
-    directory: &Path,
-    cancellation: &Cancellation,
-    newest: &mut Option<u64>,
-) -> io::Result<()> {
-    for entry in fs::read_dir(directory)? {
+type SourceCell = Arc<OnceLock<io::Result<Option<u64>>>>;
+type CommitCell = Arc<OnceLock<Option<u64>>>;
+
+/// One scan owns these observations; no proof is reused across independent scans.
+#[derive(Default)]
+pub(crate) struct ActivityCache {
+    sources: Mutex<BTreeMap<std::path::PathBuf, SourceCell>>,
+    commits: Mutex<BTreeMap<std::path::PathBuf, CommitCell>>,
+    roots: Mutex<BTreeMap<std::path::PathBuf, Option<std::path::PathBuf>>>,
+}
+
+impl ActivityCache {
+    pub fn project(
+        &self,
+        project: &Path,
+        cancellation: &Cancellation,
+        profile: &crate::profile::Profile,
+    ) -> io::Result<Option<u64>> {
+        let source = self.source(project, cancellation, profile)?;
+        let commit = self.git_root(project).and_then(|root| {
+            let cell = self
+                .commits
+                .lock()
+                .ok()
+                .map(|mut commits| Arc::clone(commits.entry(root.clone()).or_default()))?;
+            *cell.get_or_init(|| {
+                let _span = profile.span(4, &root);
+                crate::command_output(
+                    Command::new("git")
+                        .args([
+                            "--no-pager",
+                            "--no-optional-locks",
+                            "-c",
+                            "core.fsmonitor=false",
+                            "-C",
+                        ])
+                        .arg(&root)
+                        .args(["log", "-1", "--format=%ct"]),
+                    cancellation,
+                    std::time::Duration::from_secs(4),
+                )
+                .ok()
+                .and_then(|output| {
+                    String::from_utf8_lossy(&output.stdout)
+                        .trim()
+                        .parse::<u64>()
+                        .ok()
+                })
+            })
+        });
+        Ok(source.into_iter().chain(commit).max())
+    }
+
+    fn git_root(&self, project: &Path) -> Option<std::path::PathBuf> {
+        let mut visited = Vec::new();
+        let mut found = None;
+        for path in project.ancestors() {
+            if let Some(cached) = self
+                .roots
+                .lock()
+                .ok()
+                .and_then(|roots| roots.get(path).cloned())
+            {
+                found = cached;
+                break;
+            }
+            visited.push(path.to_owned());
+            if path.join(".git").exists() {
+                found = Some(path.to_owned());
+                break;
+            }
+        }
+        if let Ok(mut roots) = self.roots.lock() {
+            for path in visited {
+                roots.insert(path, found.clone());
+            }
+        }
+        found
+    }
+
+    fn source(
+        &self,
+        directory: &Path,
+        cancellation: &Cancellation,
+        profile: &crate::profile::Profile,
+    ) -> io::Result<Option<u64>> {
         if cancellation.is_cancelled() {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "scan cancelled"));
         }
-        let entry = entry?;
-        let path = entry.path();
-        let m = fs::symlink_metadata(&path)?;
-        if m.file_type().is_symlink() {
-            continue;
-        }
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if m.is_dir() {
-            let generated = [
-                ".git",
-                "node_modules",
-                "target",
-                ".next",
-                ".nuxt",
-                ".turbo",
-                ".svelte-kit",
-                ".parcel-cache",
-                "dist",
-                ".venv",
-                "__pycache__",
-                ".pytest_cache",
-                ".mypy_cache",
-                ".ruff_cache",
-                ".tox",
-                ".build",
-                "build",
-                "Pods",
-                ".gradle",
-                ".zig-cache",
-                "zig-cache",
-                "zig-out",
-                "_build",
-                "deps",
-                ".dart_tool",
-                ".terraform",
-            ];
-            if !generated.contains(&name.as_ref()) {
-                source_activity(&path, cancellation, newest)?;
+        let cell = {
+            let mut sources = self
+                .sources
+                .lock()
+                .map_err(|_| io::Error::other("source observations poisoned"))?;
+            Arc::clone(sources.entry(directory.into()).or_default())
+        };
+        match cell.get_or_init(|| {
+            let mut newest: Option<u64> = None;
+            let mut children = Vec::new();
+            {
+                let _span = profile.span(3, directory);
+                let mut visited = 0;
+                let result = (|| -> io::Result<()> {
+                    for entry in fs::read_dir(directory)? {
+                        if cancellation.is_cancelled() {
+                            return Err(io::Error::new(
+                                io::ErrorKind::Interrupted,
+                                "scan cancelled",
+                            ));
+                        }
+                        let entry = entry?;
+                        let path = entry.path();
+                        let metadata = fs::symlink_metadata(&path)?;
+                        visited += 1;
+                        if metadata.file_type().is_symlink() {
+                            continue;
+                        }
+                        if metadata.is_dir() {
+                            if !generated(&entry.file_name().to_string_lossy()) {
+                                children.push(path);
+                            }
+                        } else if metadata.is_file() {
+                            let time = metadata
+                                .modified()?
+                                .duration_since(UNIX_EPOCH)
+                                .unwrap_or_default()
+                                .as_secs();
+                            newest = Some(newest.unwrap_or_default().max(time));
+                        }
+                    }
+                    Ok(())
+                })();
+                profile.entries(2, visited);
+                result?;
             }
-        } else if m.is_file() {
-            let time = m
-                .modified()?
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs();
-            *newest = Some(newest.unwrap_or_default().max(time));
+            for child in children {
+                if let Some(time) = self.source(&child, cancellation, profile)? {
+                    newest = Some(newest.unwrap_or_default().max(time));
+                }
+            }
+            Ok(newest)
+        }) {
+            Ok(newest) => Ok(*newest),
+            Err(error) => Err(io::Error::new(error.kind(), error.to_string())),
         }
     }
-    Ok(())
+}
+
+fn generated(name: &str) -> bool {
+    let generated = [
+        ".git",
+        "node_modules",
+        "target",
+        ".next",
+        ".nuxt",
+        ".turbo",
+        ".svelte-kit",
+        ".parcel-cache",
+        "dist",
+        ".venv",
+        "__pycache__",
+        ".pytest_cache",
+        ".mypy_cache",
+        ".ruff_cache",
+        ".tox",
+        ".build",
+        "build",
+        "Pods",
+        ".gradle",
+        ".zig-cache",
+        "zig-cache",
+        "zig-out",
+        "_build",
+        "deps",
+        ".dart_tool",
+        ".terraform",
+    ];
+    generated.contains(&name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        fs::File,
+        time::{Duration, SystemTime},
+    };
+
+    fn timestamp(path: &Path, value: u64) {
+        File::open(path)
+            .expect("fixture file")
+            .set_times(fs::FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(value)))
+            .expect("fixture timestamp");
+    }
+
+    #[test]
+    fn fresh_directory_rejects_without_visiting_its_old_children() {
+        let tree = tempfile::tempdir().expect("fixture");
+        for n in 0..100 {
+            let path = tree.path().join(n.to_string());
+            fs::write(&path, b"old").expect("fixture file");
+            timestamp(&path, 1000);
+        }
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_secs();
+        let profile = crate::profile::Profile::new(true);
+        assert!(
+            aged_measure(
+                tree.path(),
+                &Cancellation::default(),
+                false,
+                now,
+                30 * crate::DAY,
+                &profile
+            )
+            .expect("age scan")
+            .is_none()
+        );
+        assert_eq!(
+            profile.entry_count(3),
+            1,
+            "recent root must make child traversal unnecessary"
+        );
+    }
+
+    #[test]
+    fn old_tree_gets_age_and_conservative_hardlink_bytes_in_one_pass() {
+        let tree = tempfile::tempdir().expect("fixture");
+        let root = tree.path().join("old");
+        fs::create_dir(&root).expect("old directory");
+        let file = root.join("a");
+        fs::write(&file, vec![0; 8192]).expect("file");
+        fs::hard_link(&file, root.join("b")).expect("inside link");
+        fs::hard_link(&file, tree.path().join("outside")).expect("outside link");
+        timestamp(&file, 1000);
+        timestamp(&root, 1000);
+        let profile = crate::profile::Profile::new(true);
+        let (activity, bytes) = aged_measure(
+            &root,
+            &Cancellation::default(),
+            false,
+            1000 + 30 * crate::DAY,
+            30 * crate::DAY,
+            &profile,
+        )
+        .expect("age scan")
+        .expect("old tree");
+        assert_eq!(activity, 1000);
+        assert_eq!(bytes, Bytes(0));
+        assert_eq!(profile.entry_count(3), 3);
+        assert_eq!(profile.entry_count(1), 0);
+    }
 }

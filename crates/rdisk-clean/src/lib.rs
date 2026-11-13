@@ -308,5 +308,6 @@ fn validate(options: &Options, item: &Item) -> io::Result<()> {
     if rule.is_none() && !special && !managed {
         return Err(io::Error::other("path is no longer authorized by its rule"));
     }
+    rdisk_scan::revalidate_age(options, item)?;
     Ok(())
 }

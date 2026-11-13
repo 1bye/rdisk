@@ -12,6 +12,7 @@ pub struct Session {
     items: Vec<Item>,
     selection: Selection,
     cleaner: Cleaner,
+    scanner: rdisk_scan::Scanner,
 }
 
 impl Session {
@@ -26,6 +27,7 @@ impl Session {
             options,
             items: Vec::new(),
             selection: Selection::default(),
+            scanner: rdisk_scan::Scanner::default(),
             cleaner: Cleaner::new(state.join("undo.json"), trash)?,
         })
     }
@@ -45,6 +47,16 @@ impl Session {
     /// Enables read-only tool probes for an actual user session, after fixture paths are resolved.
     pub fn enable_tool_probes(&mut self) {
         self.options.external_tools = true;
+    }
+
+    /// Sets an explicit worker limit for headless profiling and disk-specific scheduling.
+    pub fn set_scan_workers(&mut self, workers: usize) {
+        self.options.workers = Some(workers);
+    }
+
+    /// Emits scanner phase measurements on stderr without changing the wire protocol.
+    pub fn enable_profiling(&mut self) {
+        self.options.profile = true;
     }
 
     /// Reports recoverable Trash moves before a new scan or clean operation starts.
@@ -73,8 +85,12 @@ impl Session {
         &mut self,
         request: Request,
         cancellation: &Cancellation,
-        emit: &(impl Fn(Response) + Sync),
+        emit: &(dyn Fn(Response) + Sync),
     ) -> io::Result<()> {
+        self.options.now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
         match request {
             Request::Hello => emit(Response::Hello {
                 protocol: PROTOCOL_VERSION,
@@ -110,7 +126,11 @@ impl Session {
                         self.options.search_roots.push(temporary);
                     }
                 }
-                let items = rdisk_scan::scan(&self.options, cancellation, |event| {
+                self.options.now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs();
+                let items = self.scanner.scan(&self.options, cancellation, |event| {
                     emit(Response::Scan(event))
                 })?;
                 if !cancellation.is_cancelled() {
@@ -118,6 +138,43 @@ impl Session {
                     self.items = items;
                 }
                 emit(Response::Results(self.items.clone()));
+            }
+            Request::Refresh => {
+                if !self.scanner.needs_refresh() {
+                    return Ok(());
+                }
+                let started = std::time::Instant::now();
+                let previous = self.items.clone();
+                let selection = self.selection.clone();
+                emit(Response::Scan(rdisk_model::ScanEvent::Started {
+                    root: self.options.root.clone(),
+                }));
+                self.dispatch(
+                    Request::Scan {
+                        root: self.options.root.clone(),
+                        stale_days: self.options.stale_days,
+                    },
+                    cancellation,
+                    &|response| {
+                        if !matches!(response, Response::Scan(_))
+                            || matches!(
+                                response,
+                                Response::Scan(rdisk_model::ScanEvent::Warning(_))
+                            )
+                        {
+                            emit(response);
+                        }
+                    },
+                )?;
+                self.selection = selection.reconciled(&previous, &self.items);
+                if cancellation.is_cancelled() {
+                    emit(Response::Scan(rdisk_model::ScanEvent::Cancelled));
+                    return Ok(());
+                }
+                emit(Response::Scan(rdisk_model::ScanEvent::Finished {
+                    elapsed_ms: started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
+                    items: self.items.len(),
+                }));
             }
             Request::Results => emit(Response::Results(self.items.clone())),
             Request::Selection { ids, on } => {
@@ -142,6 +199,7 @@ impl Session {
                 &self.selection,
             )?)),
             Request::Clean { plan_id } => {
+                self.scanner.invalidate();
                 let guard = InUse::capture();
                 let report = self.cleaner.run(&plan_id, &self.options, &guard, |path| {
                     emit(Response::Progress { path: path.into() })
@@ -153,6 +211,7 @@ impl Session {
                 emit(Response::Clean(report));
             }
             Request::Undo => {
+                self.scanner.invalidate();
                 emit(Response::Clean(self.cleaner.undo()?));
                 self.items.clear();
                 self.selection = Selection::default();

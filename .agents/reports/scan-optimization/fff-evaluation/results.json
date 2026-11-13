@@ -1,0 +1,67 @@
+{
+  "version": "0.11.0",
+  "rows": [
+    {
+      "mode": "gitignored-default",
+      "run": 1,
+      "cold_index_s": 0.04213591699954122,
+      "warm_glob_s": 0.0002234999992651865,
+      "files": 3301,
+      "expected_files": 21451,
+      "output_files": 0,
+      "complete": true
+    },
+    {
+      "mode": "gitignored-default",
+      "run": 2,
+      "cold_index_s": 0.04101470799650997,
+      "warm_glob_s": 0.00017895800556289032,
+      "files": 3301,
+      "expected_files": 21451,
+      "output_files": 0,
+      "complete": true
+    },
+    {
+      "mode": "gitignored-default",
+      "run": 3,
+      "cold_index_s": 0.038152083005115855,
+      "warm_glob_s": 0.00016591700114076957,
+      "files": 3301,
+      "expected_files": 21451,
+      "output_files": 0,
+      "complete": true
+    },
+    {
+      "mode": "copied-fixture-with-ignore-whitelist",
+      "run": 1,
+      "cold_index_s": 0.07367879200319294,
+      "warm_glob_s": 0.0014502919948427007,
+      "files": 9350,
+      "expected_files": 21451,
+      "output_files": 6050,
+      "complete": true
+    },
+    {
+      "mode": "copied-fixture-with-ignore-whitelist",
+      "run": 2,
+      "cold_index_s": 0.076103499995952,
+      "warm_glob_s": 0.001468957998440601,
+      "files": 9350,
+      "expected_files": 21451,
+      "output_files": 6050,
+      "complete": true
+    },
+    {
+      "mode": "copied-fixture-with-ignore-whitelist",
+      "run": 3,
+      "cold_index_s": 0.07344137500331271,
+      "warm_glob_s": 0.0013289589987834916,
+      "files": 9350,
+      "expected_files": 21451,
+      "output_files": 6050,
+      "complete": true
+    }
+  ],
+  "scope": "Generated fixture only; native Python SDK; content/mmap/watch off; no allocated-block accounting",
+  "notes": "The whitelist copy is not a complete inventory: native SDK exclusions still omit build/dependency trees. Timings do not include rdisk rule classification, allocated-block accounting, or hardlinks."
+}

@@ -231,6 +231,27 @@ impl Item {
 pub struct Selection(pub BTreeSet<String>);
 
 impl Selection {
+    /// Preserves choices during refresh, dropping automatic selection when activity changes.
+    pub fn reconciled(&self, previous: &[Item], current: &[Item]) -> Self {
+        Self(
+            current
+                .iter()
+                .filter(|item| {
+                    match previous
+                        .iter()
+                        .find(|old| old.id == item.id && old.identity == item.identity)
+                    {
+                        Some(old) => {
+                            self.0.contains(&item.id) && (!old.preselected() || item.preselected())
+                        }
+                        None => item.preselected(),
+                    }
+                })
+                .map(|item| item.id.clone())
+                .collect(),
+        )
+    }
+
     /// Starts a selection using the catalog's conservative defaults.
     pub fn automatic(items: &[Item]) -> Self {
         Self(
@@ -340,6 +361,8 @@ pub enum Request {
         /// Project inactivity threshold.
         stale_days: u32,
     },
+    /// Refresh the current scan only when native changes or reconciliation require it.
+    Refresh,
     /// Retrieve current scan results.
     Results,
     /// Set selection for known item identifiers.
@@ -398,4 +421,4 @@ pub enum Response {
 }
 
 /// Current wire protocol revision. Incompatible peers must refuse operations.
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;

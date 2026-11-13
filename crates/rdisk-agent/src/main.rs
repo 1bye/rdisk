@@ -22,10 +22,22 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         .ok_or("HOME is unset")?;
     let mut state = None;
     let mut trash = None;
+    let mut workers = None;
+    let mut profile = false;
     let mut args = env::args_os().skip(1);
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--serve") => {}
+            Some("--profile") => profile = true,
+            Some("--scan-threads") => {
+                workers = Some(
+                    args.next()
+                        .ok_or("--scan-threads requires a number")?
+                        .to_str()
+                        .ok_or("invalid worker count")?
+                        .parse::<usize>()?,
+                )
+            }
             Some("--home") => home = args.next().ok_or("--home requires a path")?.into(),
             Some("--state") => {
                 state = Some(PathBuf::from(args.next().ok_or("--state requires a path")?))
@@ -53,6 +65,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
     let mut session = rdisk_agent::Session::new(home.clone(), state.clone(), trash)?;
+    if let Some(workers) = workers {
+        session.set_scan_workers(workers);
+    }
+    if profile {
+        session.enable_profiling();
+    }
     session.configure(
         Some(state.join("scan.json")),
         env::var_os("CARGO_TARGET_DIR").map(PathBuf::from),
@@ -83,7 +101,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 Ok(_) => {
                     let request = serde_json::from_str::<Request>(&line).map_err(|e| e.to_string());
-                    let token = if matches!(request, Ok(Request::Scan { .. })) {
+                    let token = if matches!(request, Ok(Request::Scan { .. } | Request::Refresh)) {
                         let token = Cancellation::default();
                         if let Ok(mut current) = reader_current.lock() {
                             *current = token.clone();

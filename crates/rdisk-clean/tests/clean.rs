@@ -20,6 +20,52 @@ fn fixture() -> (tempfile::TempDir, Options, Vec<rdisk_model::Item>, Cleaner) {
 }
 
 #[test]
+fn nested_source_edits_block_stale_selection_at_plan_and_execution() {
+    use std::time::{Duration, UNIX_EPOCH};
+    let tree = tempfile::tempdir().expect("fixture");
+    let home = fs::canonicalize(tree.path()).expect("home");
+    let project = home.join("repo");
+    fs::create_dir_all(project.join("src/nested")).expect("source");
+    fs::create_dir_all(project.join("target")).expect("output");
+    let manifest = project.join("Cargo.toml");
+    let source = project.join("src/nested/main.rs");
+    fs::write(&manifest, "[package]").expect("manifest");
+    fs::write(&source, "old").expect("source");
+    fs::write(project.join("target/binary"), "output").expect("output");
+    let stamp = |path: &std::path::Path, time| {
+        fs::File::open(path)
+            .expect("file")
+            .set_times(fs::FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(time)))
+            .expect("timestamp");
+    };
+    stamp(&manifest, 1000);
+    stamp(&source, 1000);
+    let mut options = Options::new(home.clone(), home.clone());
+    options.now = 1000 + 31 * rdisk_scan::DAY;
+    let items = rdisk_scan::scan(&options, &Cancellation::default(), |_| {}).expect("scan");
+    assert!(items[0].preselected());
+    let mut cleaner =
+        Cleaner::new(home.join("state/journal.json"), home.join("trash")).expect("cleaner");
+    let selection = Selection::automatic(&items);
+    stamp(&source, options.now);
+    assert_eq!(
+        rdisk_scan::identity(&fs::metadata(&items[0].path).expect("metadata")),
+        items[0].identity
+    );
+    assert!(cleaner.plan(&options, &items, &selection).is_err());
+    stamp(&source, 1000);
+    let plan = cleaner
+        .plan(&options, &items, &selection)
+        .expect("old plan");
+    stamp(&source, options.now);
+    let report = cleaner
+        .run(&plan.id, &options, &InUse::Paths(vec![]), |_| {})
+        .expect("report");
+    assert_eq!(report.skipped.len(), 1);
+    assert!(project.join("target/binary").exists());
+}
+
+#[test]
 fn dry_run_is_exact_and_trash_moves_can_be_undone_after_restart() {
     let (tree, options, items, mut cleaner) = fixture();
     let path = items[0].path.clone();

@@ -1,8 +1,11 @@
 //! Parallel, cancellable discovery and conservative allocated-byte accounting.
 
+mod index;
 pub mod managed;
 mod probe;
+mod profile;
 mod walk;
+pub use index::Scanner;
 pub use probe::command_output;
 pub use walk::{identity, measure, project_activity};
 
@@ -11,11 +14,11 @@ use rdisk_model::{Bytes, Category, CleanAction, Item, ScanEvent, Skipped, Tier};
 use rdisk_rules::{Detector, Rule, Staleness};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     fs, io,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, OnceLock,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     time::{Instant, SystemTime, UNIX_EPOCH},
@@ -47,6 +50,10 @@ pub struct Options {
     pub search_roots: Vec<PathBuf>,
     /// Enables bounded external tool probes. Off for isolated fixture scans.
     pub external_tools: bool,
+    /// Optional worker count (1–64); the default uses at most eight workers.
+    pub workers: Option<usize>,
+    /// Emit additive phase timings and operation counts to stderr.
+    pub profile: bool,
 }
 
 impl Options {
@@ -65,6 +72,8 @@ impl Options {
             temporary: None,
             search_roots: Vec::new(),
             external_tools: false,
+            workers: None,
+            profile: false,
         }
     }
 }
@@ -106,7 +115,27 @@ pub fn scan(
     cancellation: &Cancellation,
     emit: impl Fn(ScanEvent) + Sync,
 ) -> io::Result<Vec<Item>> {
-    let started = Instant::now();
+    scan_with(options, cancellation, emit, None, Instant::now())
+}
+
+fn scan_with(
+    options: &Options,
+    cancellation: &Cancellation,
+    emit: impl Fn(ScanEvent) + Sync,
+    observations: Option<&mut index::Observations>,
+    started: Instant,
+) -> io::Result<Vec<Item>> {
+    let profile = profile::Profile::with_started(options.profile, started);
+    profile.duration(11, started.elapsed());
+    if options
+        .workers
+        .is_some_and(|workers| workers == 0 || workers > 64)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "scan workers must be between 1 and 64",
+        ));
+    }
     let root = fs::canonicalize(&options.root)?;
     let home = fs::canonicalize(&options.home)?;
     if root.to_str().is_none() || home.to_str().is_none() {
@@ -152,10 +181,29 @@ pub fn scan(
         cancellation,
         emit: &emit,
         rules: &rules,
+        file_parents: rules
+            .iter()
+            .filter_map(|rule| match rule.detector {
+                Detector::Children { parent, .. } => Some(options.home.join(parent)),
+                _ => None,
+            })
+            .collect(),
+        file_paths: rules
+            .iter()
+            .filter_map(|rule| match rule.detector {
+                Detector::Exact(path) => Some(options.home.join(path)),
+                _ => None,
+            })
+            .collect(),
         items: Mutex::new(BTreeMap::new()),
-        matched: Mutex::new(HashSet::new()),
+        matched: Mutex::new(BTreeSet::new()),
         pins: Mutex::new(std::collections::BTreeSet::new()),
-        activity: Mutex::new(BTreeMap::new()),
+        activity: walk::ActivityCache::default(),
+        previous: observations.as_deref(),
+        branches: Mutex::new(HashSet::new()),
+        pin_paths: Mutex::new(BTreeMap::new()),
+        warning_paths: Mutex::new(HashSet::new()),
+        profile: &profile,
     };
     let mut probes = Vec::new();
     if let Some(target) = &options.cargo_target {
@@ -183,6 +231,8 @@ pub fn scan(
             probes.push(path);
         }
     }
+    let mut seen_probes = HashSet::new();
+    probes.retain(|path| seen_probes.insert(path.clone()));
     let mut quick = Vec::new();
     for path in probes {
         if cancellation.is_cancelled() {
@@ -207,17 +257,20 @@ pub fn scan(
         let Some(item) = state.detect(&path, &metadata, &[]) else {
             continue;
         };
-        if !state.reserve(&item) {
+        if !state.reserve(&item.item) {
             continue;
         }
-        (state.emit)(ScanEvent::Found(item.clone()));
+        (state.emit)(ScanEvent::Found(item.item.clone()));
         quick.push(item);
     }
 
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(std::thread::available_parallelism().map_or(2, |n| n.get().min(8)))
-        .build()
-        .map_err(io::Error::other)?;
+    let pool =
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(options.workers.unwrap_or_else(|| {
+                std::thread::available_parallelism().map_or(2, |n| n.get().min(8))
+            }))
+            .build()
+            .map_err(io::Error::other)?;
     pool.install(|| {
         rayon::join(
             || quick.into_par_iter().for_each(|item| state.size(item)),
@@ -247,6 +300,7 @@ pub fn scan(
             .clone();
         pool.install(|| {
             [0, 1, 2].par_iter().for_each(|kind| {
+                let _span = profile.span(8 + *kind, &options.home);
                 let result = match kind {
                     0 => managed::toolchains(&options, &pins, cancellation),
                     1 => managed::simulators(&options, cancellation),
@@ -270,6 +324,18 @@ pub fn scan(
         });
     }
 
+    let branches = state
+        .branches
+        .into_inner()
+        .map_err(|_| io::Error::other("index poisoned"))?;
+    let pin_paths = state
+        .pin_paths
+        .into_inner()
+        .map_err(|_| io::Error::other("pin index poisoned"))?;
+    let warnings = state
+        .warning_paths
+        .into_inner()
+        .map_err(|_| io::Error::other("warning index poisoned"))?;
     let items: Vec<_> = state
         .items
         .into_inner()
@@ -277,11 +343,57 @@ pub fn scan(
         .into_values()
         .collect();
     if cancellation.is_cancelled() {
+        profile.finish("cancelled");
         emit(ScanEvent::Cancelled);
         return Ok(items);
     }
 
+    if let Some(observations) = observations {
+        let _span = profile.span(12, &options.home);
+        let mut next = index::Observations {
+            covered: observations.covered.clone(),
+            project_reuse: observations.project_reuse,
+            ..index::Observations::default()
+        };
+        for path in branches {
+            next.branches.insert(
+                path,
+                index::Branch {
+                    items: Vec::new(),
+                    pins: BTreeSet::new(),
+                },
+            );
+        }
+        // Assign by path ancestry, rather than testing every item against every branch.
+        // There can be nested root/home boundaries; both owners need complete snapshots.
+        for warning in warnings {
+            for path in warning.ancestors() {
+                next.branches.remove(path);
+            }
+        }
+        for item in &items {
+            for path in item.path.ancestors() {
+                if let Some(branch) = next.branches.get_mut(path) {
+                    branch.items.push(item.clone());
+                }
+            }
+        }
+        for (pin, values) in pin_paths {
+            for path in pin.ancestors() {
+                if let Some(branch) = next.branches.get_mut(path) {
+                    branch.pins.extend(values.iter().cloned());
+                }
+            }
+        }
+        next.items = items
+            .iter()
+            .cloned()
+            .map(|item| (item.path.clone(), item))
+            .collect();
+        *observations = next;
+    }
     if let Some(path) = &options.cache {
+        let _span = profile.span(13, path);
         let cache = Cache {
             revision: CACHE_REVISION,
             root: options.root.clone(),
@@ -298,7 +410,9 @@ pub fn scan(
                 .recursive(true)
                 .mode(0o700)
                 .create(parent)?;
-            let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+            let mut temporary = tempfile::Builder::new()
+                .prefix(".rdisk-scan-cache-")
+                .tempfile_in(parent)?;
             temporary.write_all(&serde_json::to_vec(&cache)?)?;
             temporary.persist(path).map_err(|error| error.error)?;
             Ok(())
@@ -310,6 +424,7 @@ pub fn scan(
             }));
         }
     }
+    profile.finish("finished");
     emit(ScanEvent::Finished {
         elapsed_ms: started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
         items: items.len(),
@@ -317,19 +432,49 @@ pub fn scan(
     Ok(items)
 }
 
+fn contains_overlap(paths: &BTreeSet<PathBuf>, path: &Path) -> bool {
+    path.ancestors().any(|ancestor| paths.contains(ancestor))
+        || paths
+            .range(path.to_owned()..)
+            .next()
+            .is_some_and(|next| next.starts_with(path))
+}
+
+fn reserve_path(matched: &mut BTreeSet<PathBuf>, path: &Path) -> bool {
+    if contains_overlap(matched, path) {
+        return false;
+    }
+    matched.insert(path.to_owned())
+}
+
+struct Detected {
+    item: Item,
+    measured: Option<Bytes>,
+}
+
 struct Scan<'a, F> {
     options: &'a Options,
     cancellation: &'a Cancellation,
     emit: &'a F,
     rules: &'a [Rule],
+    file_parents: HashSet<PathBuf>,
+    file_paths: HashSet<PathBuf>,
     items: Mutex<BTreeMap<PathBuf, Item>>,
-    matched: Mutex<HashSet<PathBuf>>,
+    matched: Mutex<BTreeSet<PathBuf>>,
     pins: Mutex<std::collections::BTreeSet<String>>,
-    activity: Mutex<BTreeMap<PathBuf, Arc<OnceLock<Option<u64>>>>>,
+    activity: walk::ActivityCache,
+    previous: Option<&'a index::Observations>,
+    branches: Mutex<HashSet<PathBuf>>,
+    pin_paths: Mutex<BTreeMap<PathBuf, BTreeSet<String>>>,
+    warning_paths: Mutex<HashSet<PathBuf>>,
+    profile: &'a profile::Profile,
 }
 
 impl<F: Fn(ScanEvent) + Sync> Scan<'_, F> {
     fn warn(&self, path: &Path, error: impl ToString) {
+        if let Ok(mut warnings) = self.warning_paths.lock() {
+            warnings.insert(path.to_owned());
+        }
         // An incomplete source inventory cannot establish that a toolchain is unused.
         if let Ok(mut pins) = self.pins.lock() {
             pins.insert("*".into());
@@ -341,19 +486,31 @@ impl<F: Fn(ScanEvent) + Sync> Scan<'_, F> {
     }
 
     fn reserve(&self, item: &Item) -> bool {
+        let _span = self.profile.span(2, &item.path);
         let Ok(mut matched) = self.matched.lock() else {
             return false;
         };
-        if matched
-            .iter()
-            .any(|p| item.path.starts_with(p) || p.starts_with(&item.path))
-        {
-            return false;
-        }
-        matched.insert(item.path.clone())
+        reserve_path(&mut matched, &item.path)
     }
 
-    fn detect(&self, path: &Path, metadata: &fs::Metadata, siblings: &[String]) -> Option<Item> {
+    fn previous_item(&self, path: &Path, metadata: &fs::Metadata) -> Option<&Item> {
+        let previous = self.previous?;
+        if !previous.covered(path) || previous.changed(path) {
+            return None;
+        }
+        previous
+            .items
+            .get(path)
+            .filter(|item| item.identity == identity(metadata))
+    }
+
+    fn detect(
+        &self,
+        path: &Path,
+        metadata: &fs::Metadata,
+        siblings: &[String],
+    ) -> Option<Detected> {
+        let classification = self.profile.span(1, path);
         if recovery_item(&self.options.home, path) {
             return None;
         }
@@ -377,6 +534,7 @@ impl<F: Fn(ScanEvent) + Sync> Scan<'_, F> {
             return None;
         }
         let mut activity = None;
+        let mut measured = None;
         let mut stale = false;
         let (id, category, tier, regenerate, action, age) = if let Some(rule) = rule {
             (
@@ -415,16 +573,36 @@ impl<F: Fn(ScanEvent) + Sync> Scan<'_, F> {
                 Staleness::Untouched(3),
             )
         };
+        drop(classification);
         match age {
             Staleness::Project => {}
             Staleness::Untouched(days) => {
-                let newest =
-                    walk::newest_activity(path, self.cancellation, id == "os-temp").ok()?;
-                if self.options.now.saturating_sub(newest) < u64::from(days) * DAY {
-                    return None;
+                let cached = self
+                    .previous_item(path, metadata)
+                    .filter(|item| id != "os-temp" && item.rule == id)
+                    .and_then(|item| item.activity.map(|time| Some((time, item.bytes))));
+                let measurement = cached.map(Ok).unwrap_or_else(|| {
+                    walk::aged_measure(
+                        path,
+                        self.cancellation,
+                        id == "os-temp",
+                        self.options.now,
+                        u64::from(days) * DAY,
+                        self.profile,
+                    )
+                });
+                match measurement {
+                    Ok(Some((newest, bytes))) => {
+                        activity = Some(newest);
+                        measured = Some(bytes);
+                        stale = true;
+                    }
+                    Ok(None) => return None,
+                    Err(error) => {
+                        self.warn(path, error);
+                        return None;
+                    }
                 }
-                activity = Some(newest);
-                stale = true;
             }
             Staleness::None => {}
         }
@@ -435,39 +613,58 @@ impl<F: Fn(ScanEvent) + Sync> Scan<'_, F> {
         }
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| path.display().to_string());
-        Some(Item {
-            id: format!("{id}:{}", path.display()),
-            rule: id.into(),
-            path: path.into(),
-            name,
-            category,
-            tier,
-            bytes: Bytes(0),
-            activity,
-            stale,
-            regenerate: regenerate.into(),
-            action,
-            identity: identity(metadata),
+        if measured.is_none() {
+            measured = self.previous_item(path, metadata).map(|item| {
+                self.profile.entries(7, 1);
+                item.bytes
+            });
+        }
+        Some(Detected {
+            item: Item {
+                id: format!("{id}:{}", path.display()),
+                rule: id.into(),
+                path: path.into(),
+                name,
+                category,
+                tier,
+                bytes: Bytes(0),
+                activity,
+                stale,
+                regenerate: regenerate.into(),
+                action,
+                identity: identity(metadata),
+            },
+            measured,
         })
     }
 
     fn update_project_activity(&self, item: &mut Item) {
-        if let Some(parent) = item.path.parent() {
-            let cached = self
+        let cached = self.previous.and_then(|previous| {
+            let parent = item.path.parent()?;
+            if !previous.project_reuse || previous.changed(parent) || previous.git_changed {
+                return None;
+            }
+            previous
+                .items
+                .get(&item.path)
+                .filter(|old| old.identity == item.identity && old.rule == item.rule)
+        });
+        if let Some(cached) = cached {
+            item.activity = cached.activity;
+        } else if let Some(parent) = item.path.parent() {
+            item.activity = self
                 .activity
-                .lock()
+                .project(parent, self.cancellation, self.profile)
                 .ok()
-                .map(|mut activities| Arc::clone(activities.entry(parent.into()).or_default()));
-            item.activity = cached.and_then(|cached| {
-                *cached.get_or_init(|| project_activity(parent, self.cancellation).ok().flatten())
-            });
+                .flatten();
         }
         item.stale = item.activity.is_some_and(|time| {
             self.options.now.saturating_sub(time) >= u64::from(self.options.stale_days) * DAY
         });
     }
 
-    fn size(&self, mut item: Item) {
+    fn size(&self, detected: Detected) {
+        let Detected { mut item, measured } = detected;
         if self.cancellation.is_cancelled() {
             return;
         }
@@ -478,7 +675,10 @@ impl<F: Fn(ScanEvent) + Sync> Scan<'_, F> {
         {
             self.update_project_activity(&mut item);
         }
-        match measure(&item.path, self.cancellation) {
+        match measured
+            .map(Ok)
+            .unwrap_or_else(|| walk::measure_profiled(&item.path, self.cancellation, self.profile))
+        {
             Ok(bytes) => item.bytes = bytes,
             Err(error) => {
                 self.warn(&item.path, format!("Incomplete size: {error}"));
@@ -494,6 +694,21 @@ impl<F: Fn(ScanEvent) + Sync> Scan<'_, F> {
         (self.emit)(ScanEvent::Sized(item));
     }
 
+    fn file_candidate(&self, path: &Path) -> bool {
+        path.file_name()
+            .is_some_and(|name| name == "rust-toolchain" || name == "rust-toolchain.toml")
+            || self.file_paths.contains(path)
+            || path.parent().is_some_and(|parent| {
+                self.file_parents.contains(parent)
+                    || self.options.temporary.as_deref() == Some(parent)
+            })
+            || path
+                .strip_prefix(&self.options.home)
+                .ok()
+                .and_then(rdisk_rules::transcript)
+                .is_some()
+    }
+
     fn walk(&self, directory: &Path, device: u64) {
         if self.cancellation.is_cancelled() {
             return;
@@ -501,6 +716,54 @@ impl<F: Fn(ScanEvent) + Sync> Scan<'_, F> {
         if self.matched.lock().is_ok_and(|m| m.contains(directory)) {
             return;
         }
+        let base = if directory.starts_with(&self.options.home) {
+            &self.options.home
+        } else {
+            &self.options.root
+        };
+        if self.previous.is_some()
+            && directory
+                .strip_prefix(base)
+                .is_ok_and(|relative| relative.components().count() == 3)
+        {
+            if let Ok(mut branches) = self.branches.lock() {
+                branches.insert(directory.to_owned());
+            }
+            if let Some(branch) = self
+                .previous
+                .and_then(|previous| previous.branch(directory))
+            {
+                self.profile.entries(6, 1);
+                if let Ok(mut pins) = self.pins.lock() {
+                    pins.extend(branch.pins.iter().cloned());
+                }
+                // Retain pins on branch replay, including branches without cleanup candidates.
+                if let Ok(mut pins) = self.pin_paths.lock() {
+                    pins.insert(directory.to_owned(), branch.pins.clone());
+                }
+                for cached in &branch.items {
+                    let mut item = cached.clone();
+                    if item.tier == Tier::Rebuild {
+                        item.stale = item.activity.is_some_and(|time| {
+                            self.options.now.saturating_sub(time)
+                                >= u64::from(self.options.stale_days) * DAY
+                        });
+                    }
+                    if self.reserve(&item) {
+                        let mut provisional = item.clone();
+                        provisional.bytes = Bytes(0);
+                        provisional.stale = false;
+                        (self.emit)(ScanEvent::Found(provisional));
+                        if let Ok(mut items) = self.items.lock() {
+                            items.insert(item.path.clone(), item.clone());
+                        }
+                        (self.emit)(ScanEvent::Sized(item));
+                    }
+                }
+                return;
+            }
+        }
+        let discovery = self.profile.span(0, directory);
         let entries = match fs::read_dir(directory) {
             Ok(entries) => entries,
             Err(error) => {
@@ -528,12 +791,15 @@ impl<F: Fn(ScanEvent) + Sync> Scan<'_, F> {
             })
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .collect();
+        self.profile.entries(0, entries.len() as u64);
+        drop(discovery);
         if self.options.external_tools
             && directory != self.options.root
             && siblings.iter().any(|name| name == ".git")
             && fs::symlink_metadata(directory.join(".git")).is_ok_and(|m| m.is_file())
         {
-            match managed::worktree(directory, self.cancellation) {
+            let _span = self.profile.span(7, directory);
+            match managed::worktree_profiled(directory, self.cancellation, self.profile) {
                 Ok(Some(mut item)) => {
                     item.stale = item.activity.is_some_and(|time| {
                         self.options.now.saturating_sub(time)
@@ -557,6 +823,18 @@ impl<F: Fn(ScanEvent) + Sync> Scan<'_, F> {
                 return;
             }
             let path = entry.path();
+            if self
+                .options
+                .temporary
+                .as_ref()
+                .is_some_and(|root| path.parent() == Some(root))
+                && entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| name.starts_with("rdisk-probe-"))
+            {
+                return;
+            }
             if path.to_str().is_none() {
                 self.warn(
                     directory,
@@ -570,6 +848,21 @@ impl<F: Fn(ScanEvent) + Sync> Scan<'_, F> {
             if recovery_item(&self.options.home, &path) {
                 return;
             }
+            let discovery = self.profile.span(0, &path);
+            let kind = match entry.file_type() {
+                Ok(kind) => kind,
+                Err(error) => {
+                    self.warn(&path, error);
+                    return;
+                }
+            };
+            if kind.is_symlink()
+                || (!kind.is_dir() && !kind.is_file())
+                || (kind.is_file() && !self.file_candidate(&path))
+            {
+                return;
+            }
+            self.profile.entries(4, 1);
             let metadata = match fs::symlink_metadata(&path) {
                 Ok(m) => m,
                 Err(e) => {
@@ -577,6 +870,7 @@ impl<F: Fn(ScanEvent) + Sync> Scan<'_, F> {
                     return;
                 }
             };
+            drop(discovery);
             if metadata.file_type().is_symlink() || identity(&metadata).device != device {
                 return;
             }
@@ -585,11 +879,15 @@ impl<F: Fn(ScanEvent) + Sync> Scan<'_, F> {
                     || entry.file_name() == "rust-toolchain.toml")
                 && let Ok(mut pins) = self.pins.lock()
             {
-                pins.insert(managed::toolchain_pin(&path));
+                let pin = managed::toolchain_pin(&path);
+                pins.insert(pin.clone());
+                if let Ok(mut paths) = self.pin_paths.lock() {
+                    paths.insert(path.clone(), BTreeSet::from([pin]));
+                }
             }
             if let Some(item) = self.detect(&path, &metadata, &siblings) {
-                if self.reserve(&item) {
-                    (self.emit)(ScanEvent::Found(item.clone()));
+                if self.reserve(&item.item) {
+                    (self.emit)(ScanEvent::Found(item.item.clone()));
                     self.size(item);
                 }
             } else if metadata.is_dir() && entry.file_name() != ".git" {
@@ -617,6 +915,52 @@ pub fn safe_ancestry(root: &Path, path: &Path) -> bool {
     true
 }
 
+/// Rechecks age eligibility from the live filesystem without trusting cached activity.
+///
+/// Manually selected active project outputs remain allowed. Outputs selected because
+/// they were stale must still have known, old source activity at plan/run time.
+///
+/// # Errors
+/// Returns fresh traversal errors or an error when the age policy no longer holds.
+pub fn revalidate_age(options: &Options, item: &Item) -> io::Result<()> {
+    let age = rdisk_rules::catalog()
+        .iter()
+        .find(|rule| rule.id == item.rule)
+        .map(|rule| rule.staleness)
+        .unwrap_or_else(|| match item.rule.as_str() {
+            "os-temp" => Staleness::Untouched(3),
+            "codex-transcript" | "claude-transcript" => Staleness::Untouched(30),
+            _ => Staleness::None,
+        });
+    let cancellation = Cancellation::default();
+    let eligible = match age {
+        Staleness::Project if item.stale => item
+            .path
+            .parent()
+            .map(|parent| project_activity(parent, &cancellation))
+            .transpose()?
+            .flatten()
+            .is_some_and(|time| {
+                options.now.saturating_sub(time) >= u64::from(options.stale_days) * DAY
+            }),
+        Staleness::Untouched(days) => walk::aged_measure(
+            &item.path,
+            &cancellation,
+            item.rule == "os-temp",
+            options.now,
+            u64::from(days) * DAY,
+            &profile::Profile::new(false),
+        )?
+        .is_some(),
+        _ => true,
+    };
+    if eligible {
+        Ok(())
+    } else {
+        Err(io::Error::other("path is no longer stale; scan again"))
+    }
+}
+
 fn recovery_item(home: &Path, path: &Path) -> bool {
     if !path
         .file_name()
@@ -635,4 +979,29 @@ fn recovery_item(home: &Path, path: &Path) -> bool {
         .and_then(Path::parent)
         .and_then(Path::file_name)
         .is_some_and(|name| name == ".Trashes" || name.to_string_lossy().starts_with(".Trash-"))
+}
+
+#[cfg(test)]
+mod overlap_tests {
+    use super::*;
+    #[test]
+    fn ordered_reservations_reject_both_overlap_directions_but_allow_siblings() {
+        let mut matched = BTreeSet::new();
+        for path in ["/a/project/target", "/a/project-2/target", "/b/cache"] {
+            assert!(reserve_path(&mut matched, Path::new(path)));
+        }
+        for path in [
+            "/a/project/target",
+            "/a/project",
+            "/a/project/target/debug",
+            "/a",
+            "/",
+        ] {
+            assert!(!reserve_path(&mut matched, Path::new(path)));
+        }
+        assert!(reserve_path(
+            &mut matched,
+            Path::new("/a/project/target-other")
+        ));
+    }
 }

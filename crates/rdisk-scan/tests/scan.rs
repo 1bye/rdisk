@@ -293,3 +293,15 @@ fn non_utf8_names_are_kept_without_breaking_json_streams() {
     assert!(items.is_empty());
     assert!(path.exists());
 }
+
+#[test]
+fn invalid_worker_limits_return_an_error_instead_of_panicking() {
+    let tree = tempfile::tempdir().expect("fixture");
+    for workers in [0, 65] {
+        let mut options = Options::new(tree.path().into(), tree.path().into());
+        options.workers = Some(workers);
+        let error = rdisk_scan::scan(&options, &Cancellation::default(), |_| {})
+            .expect_err("invalid worker count");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+    }
+}

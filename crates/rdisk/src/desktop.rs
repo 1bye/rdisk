@@ -19,6 +19,7 @@ struct Root {
     runtime: RuntimeContext,
     work: Option<AsyncAction<(), io::Error>>,
     _events: gpui::Task<()>,
+    _refresh: gpui::Task<()>,
     _subscription: gpui::Subscription,
 }
 
@@ -198,6 +199,25 @@ fn app() -> Result<App, Box<dyn std::error::Error>> {
                     });
                     let initial = Arc::clone(&backend);
                     let executor = cx.background_executor().clone();
+                    let refresh = Arc::clone(&backend);
+                    let refresh_executor = executor.clone();
+                    let refresher = cx.spawn(async move |_, _| {
+                        loop {
+                            refresh_executor
+                                .timer(std::time::Duration::from_secs(2))
+                                .await;
+                            let state = refresh.snapshot();
+                            if state.phase != Phase::Ready || state.plan.is_some() {
+                                continue;
+                            }
+                            let refresh = Arc::clone(&refresh);
+                            refresh_executor
+                                .spawn(async move {
+                                    let _ = refresh.request(&state.host, Request::Refresh);
+                                })
+                                .await;
+                        }
+                    });
                     let work = runtime.action(cx, async move {
                         executor
                             .spawn(async move {
@@ -218,6 +238,7 @@ fn app() -> Result<App, Box<dyn std::error::Error>> {
                         runtime,
                         work: Some(work),
                         _events: listener,
+                        _refresh: refresher,
                         _subscription: subscription,
                     }
                 })

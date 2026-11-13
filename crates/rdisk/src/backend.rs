@@ -246,13 +246,20 @@ impl Backend {
             return Ok(vec![Response::Ready]);
         }
         let token = Cancellation::default();
-        let mut connections = self.connections.try_lock().map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "another operation is in progress",
-            )
-        })?;
-        if matches!(request, Request::Scan { .. }) {
+        let mut connections = if matches!(request, Request::Refresh) {
+            self.connections.try_lock().map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "another operation is in progress",
+                )
+            })?
+        } else {
+            self.connections
+                .lock()
+                .map_err(|_| io::Error::other("connection state poisoned"))?
+        };
+        let previous = matches!(request, Request::Refresh).then(|| self.snapshot());
+        if matches!(request, Request::Scan { .. } | Request::Refresh) {
             *self
                 .cancellation
                 .lock()
@@ -263,7 +270,21 @@ impl Backend {
             .ok_or_else(|| io::Error::other("unknown host"))?;
         let responses = Mutex::new(Vec::new());
         let emit = |response: Response| {
-            self.apply(host, &response);
+            if previous.is_some() && matches!(response, Response::Scan(ScanEvent::Started { .. })) {
+                self.update(|state| {
+                    state.phase = Phase::Scanning;
+                    state.plan = None;
+                    state.warnings.clear();
+                    state.message = "Updating scan…".into();
+                });
+            } else {
+                self.apply(host, &response);
+            }
+            if let (Some(previous), Response::Results(items)) = (&previous, &response) {
+                self.update(|state| {
+                    state.selection = previous.selection.reconciled(&previous.items, items);
+                });
+            }
             // Streaming events are presentation updates; command results retain only final payloads.
             if !matches!(response, Response::Scan(_) | Response::Progress { .. })
                 && let Ok(mut responses) = responses.lock()

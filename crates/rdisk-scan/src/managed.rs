@@ -67,19 +67,17 @@ fn item(
 /// # Errors
 /// Returns Git failures. Main worktrees, dirty trees, and unmerged branches return None.
 pub fn worktree(path: &Path, cancel: &Cancellation) -> io::Result<Option<Item>> {
+    worktree_profiled(path, cancel, &crate::profile::Profile::new(false))
+}
+
+pub(crate) fn worktree_profiled(
+    path: &Path,
+    cancel: &Cancellation,
+    profile: &crate::profile::Profile,
+) -> io::Result<Option<Item>> {
     if !fs::symlink_metadata(path.join(".git")).is_ok_and(|m| m.is_file()) {
         return Ok(None);
     }
-    let status = git(
-        path,
-        &[
-            "status",
-            "--porcelain=v1",
-            "--untracked-files=all",
-            "--ignored=matching",
-        ],
-        cancel,
-    )?;
     let branch = git(
         path,
         &["symbolic-ref", "--quiet", "--short", "HEAD"],
@@ -117,7 +115,23 @@ pub fn worktree(path: &Path, cancel: &Cancellation) -> io::Result<Option<Item>> 
     )
     .unwrap_or_default();
     let deleted = upstream.trim() == "[gone]";
-    if !rdisk_rules::worktree_eligible(status.trim().is_empty(), merged, deleted) {
+    // Branch eligibility is cheap and independent of filesystem cleanliness.
+    // Never walk an entire active worktree just to establish it cannot be removed.
+    if !rdisk_rules::worktree_eligible(true, merged, deleted) {
+        return Ok(None);
+    }
+    profile.entries(8, 1);
+    let status = git(
+        path,
+        &[
+            "status",
+            "--porcelain=v1",
+            "--untracked-files=all",
+            "--ignored=matching",
+        ],
+        cancel,
+    )?;
+    if !status.trim().is_empty() {
         return Ok(None);
     }
     let bytes = crate::measure(path, cancel)?;
@@ -420,5 +434,64 @@ pub fn validate(options: &Options, item: &Item) -> io::Result<()> {
         Ok(())
     } else {
         Err(io::Error::other("managed resource is no longer eligible"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unmerged_worktrees_skip_the_expensive_status_walk() {
+        let tree = tempfile::tempdir().expect("fixture");
+        let main = tree.path().join("main");
+        let linked = tree.path().join("linked");
+        fs::create_dir(&main).expect("repository");
+        let run = |path: &Path, args: &[&str]| {
+            let output = Command::new("git")
+                .arg("-C")
+                .arg(path)
+                .args([
+                    "-c",
+                    "user.name=Fixture",
+                    "-c",
+                    "user.email=fixture@localhost",
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .output()
+                .expect("git");
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        run(&main, &["init", "-b", "main"]);
+        fs::write(main.join("source"), "base").expect("source");
+        run(&main, &["add", "."]);
+        run(&main, &["commit", "-m", "base"]);
+        run(
+            &main,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "feature",
+                linked.to_str().expect("path"),
+            ],
+        );
+        fs::write(linked.join("source"), "unmerged").expect("source");
+        run(&linked, &["commit", "-am", "feature"]);
+        let profile = crate::profile::Profile::new(true);
+        assert!(
+            worktree_profiled(&linked, &Cancellation::default(), &profile)
+                .expect("detector")
+                .is_none()
+        );
+        assert_eq!(profile.entry_count(8), 0);
     }
 }
