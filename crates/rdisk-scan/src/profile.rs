@@ -11,7 +11,7 @@ use std::{
     time::Instant,
 };
 
-const PHASES: [&str; 14] = [
+const PHASES: [&str; 21] = [
     "discovery_io",
     "classification",
     "overlap",
@@ -26,15 +26,32 @@ const PHASES: [&str; 14] = [
     "watch_setup",
     "index_commit",
     "cache_write",
+    "worktree_head",
+    "worktree_common_dir",
+    "worktree_merged_branches",
+    "worktree_upstream",
+    "worktree_status",
+    "worktree_size",
+    "worktree_activity",
 ];
+
+pub(crate) enum WorktreePhase {
+    Head = 14,
+    CommonDir,
+    MergedBranches,
+    Upstream,
+    Status,
+    Size,
+    Activity,
+}
 
 #[derive(Debug)]
 pub(crate) struct Profile {
     enabled: bool,
     started: Instant,
-    nanos: [AtomicU64; 14],
-    calls: [AtomicU64; 14],
-    entries: [AtomicU64; 11],
+    nanos: [AtomicU64; PHASES.len()],
+    calls: [AtomicU64; PHASES.len()],
+    entries: [AtomicU64; 12],
     slowest: Mutex<Vec<SlowOperation>>,
     status: Mutex<&'static str>,
 }
@@ -165,6 +182,7 @@ impl Drop for Profile {
             "git_status",
             "bulk_size",
             "bulk_discovery",
+            "worktree_merge_cache_hits",
         ]
         .into_iter()
         .enumerate()

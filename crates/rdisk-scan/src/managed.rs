@@ -1,13 +1,15 @@
 //! Live tool evidence for worktrees, toolchains, simulators, and Docker.
 
+use crate::profile::{Profile, WorktreePhase};
 use crate::{Cancellation, Options, command_output};
 use rayon::prelude::*;
 use rdisk_model::{Bytes, Category, CleanAction, DockerStorage, DockerUsage, Item, Tool};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs, io,
     path::{Path, PathBuf},
     process::Command,
+    sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
 
@@ -16,7 +18,17 @@ fn text(command: &mut Command, cancel: &Cancellation) -> io::Result<String> {
     String::from_utf8(output.stdout).map_err(io::Error::other)
 }
 
-fn git(path: &Path, args: &[&str], cancel: &Cancellation) -> io::Result<String> {
+fn git(
+    path: &Path,
+    args: &[&str],
+    cancel: &Cancellation,
+    profile: &Profile,
+    phase: WorktreePhase,
+) -> io::Result<String> {
+    if cancel.is_cancelled() {
+        return Err(io::Error::new(io::ErrorKind::Interrupted, "scan cancelled"));
+    }
+    let _span = profile.span(phase as usize, path);
     text(
         Command::new("git")
             .args([
@@ -64,32 +76,46 @@ fn item(
     })
 }
 
+type RepositoryMerges = [OnceLock<Option<BTreeSet<String>>>; 2];
+
+/// Shared ref results for a single scan.
+#[derive(Default)]
+pub(crate) struct WorktreeMerges(Mutex<BTreeMap<PathBuf, Arc<RepositoryMerges>>>);
+
 /// Verifies a linked worktree is clean and its branch is merged into a surviving base or gone.
 ///
 /// # Errors
 /// Returns Git failures. Main worktrees, dirty trees, and unmerged branches return None.
 pub fn worktree(path: &Path, cancel: &Cancellation) -> io::Result<Option<Item>> {
-    worktree_profiled(path, cancel, &crate::profile::Profile::new(false))
+    worktree_profiled(path, cancel, &Profile::new(false), None)
 }
 
 pub(crate) fn worktree_profiled(
     path: &Path,
     cancel: &Cancellation,
-    profile: &crate::profile::Profile,
+    profile: &Profile,
+    merges: Option<&WorktreeMerges>,
 ) -> io::Result<Option<Item>> {
     if !fs::symlink_metadata(path.join(".git")).is_ok_and(|m| m.is_file()) {
         return Ok(None);
     }
-    let branch = git(
+    let head = git(
         path,
-        &["symbolic-ref", "--quiet", "--short", "HEAD"],
+        &["symbolic-ref", "--quiet", "HEAD"],
         cancel,
+        profile,
+        WorktreePhase::Head,
     )?;
-    let branch = branch.trim();
+    let head = head.trim();
+    let Some(branch) = head.strip_prefix("refs/heads/") else {
+        return Ok(None);
+    };
     let common = git(
         path,
         &["rev-parse", "--path-format=absolute", "--git-common-dir"],
         cancel,
+        profile,
+        WorktreePhase::CommonDir,
     )?;
     let common = PathBuf::from(common.trim());
     let main = common
@@ -98,26 +124,51 @@ pub(crate) fn worktree_profiled(
     if main == path {
         return Ok(None);
     }
-    let merged = ["main", "master"].iter().any(|base| {
-        git(
-            path,
-            &["branch", "--merged", base, "--format=%(refname:short)"],
-            cancel,
-        )
-        .is_ok_and(|branches| branches.lines().any(|b| b.trim() == branch))
+    let repository = merges.and_then(|merges| {
+        let mut repositories = merges.0.lock().ok()?;
+        Some(Arc::clone(repositories.entry(common).or_default()))
     });
-    let upstream = git(
-        path,
-        &[
-            "for-each-ref",
-            "--format=%(upstream:track)",
-            &format!("refs/heads/{branch}"),
-        ],
-        cancel,
-    )
-    .unwrap_or_default();
-    let deleted = upstream.trim() == "[gone]";
-    // Branch eligibility is cheap and independent of filesystem cleanliness.
+    let bases = ["refs/heads/main", "refs/heads/master"];
+    let merged = bases.iter().enumerate().any(|(index, base)| {
+        let query = || {
+            git(
+                path,
+                &["branch", "--merged", base, "--format=%(refname)"],
+                cancel,
+                profile,
+                WorktreePhase::MergedBranches,
+            )
+        };
+        if let Some(repository) = &repository {
+            let mut queried = false;
+            let result = repository[index].get_or_init(|| {
+                queried = true;
+                query()
+                    .ok()
+                    .map(|branches| branches.lines().map(str::to_owned).collect())
+            });
+            if let Some(branches) = result {
+                if !queried {
+                    profile.entries(11, 1);
+                }
+                return branches.contains(head);
+            }
+            // A failed probe leaves subsequent worktrees free to make their own query.
+            if queried {
+                return false;
+            }
+        }
+        query().is_ok_and(|branches| branches.lines().any(|branch| branch == head))
+    });
+    let deleted = !merged
+        && git(
+            path,
+            &["for-each-ref", "--format=%(upstream:track)", head],
+            cancel,
+            profile,
+            WorktreePhase::Upstream,
+        )
+        .is_ok_and(|upstream| upstream.trim() == "[gone]");
     // Never walk an entire active worktree just to establish it cannot be removed.
     if !rdisk_rules::worktree_eligible(true, merged, deleted) {
         return Ok(None);
@@ -132,11 +183,16 @@ pub(crate) fn worktree_profiled(
             "--ignored=matching",
         ],
         cancel,
+        profile,
+        WorktreePhase::Status,
     )?;
     if !status.trim().is_empty() {
         return Ok(None);
     }
-    let bytes = crate::measure(path, cancel)?;
+    let bytes = {
+        let _span = profile.span(WorktreePhase::Size as usize, path);
+        crate::measure(path, cancel)?
+    };
     let mut found = item(
         path.into(),
         "worktree",
@@ -144,6 +200,7 @@ pub(crate) fn worktree_profiled(
         Tool::Worktree,
         bytes,
     )?;
+    let _span = profile.span(WorktreePhase::Activity as usize, path);
     found.activity = crate::project_activity(path, cancel)?;
     Ok(Some(found))
 }
@@ -635,40 +692,43 @@ pub fn validate(options: &Options, item: &Item) -> io::Result<()> {
 mod tests {
     use super::*;
 
+    fn run_git(path: &Path, args: &[&str]) {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(path)
+            .args([
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@localhost",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "tag.gpgSign=false",
+            ])
+            .args(args)
+            .output()
+            .expect("git");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
     #[test]
     fn unmerged_worktrees_skip_the_expensive_status_walk() {
         let tree = tempfile::tempdir().expect("fixture");
         let main = tree.path().join("main");
         let linked = tree.path().join("linked");
         fs::create_dir(&main).expect("repository");
-        let run = |path: &Path, args: &[&str]| {
-            let output = Command::new("git")
-                .arg("-C")
-                .arg(path)
-                .args([
-                    "-c",
-                    "user.name=Fixture",
-                    "-c",
-                    "user.email=fixture@localhost",
-                    "-c",
-                    "core.hooksPath=/dev/null",
-                    "-c",
-                    "commit.gpgsign=false",
-                ])
-                .args(args)
-                .output()
-                .expect("git");
-            assert!(
-                output.status.success(),
-                "{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-        };
-        run(&main, &["init", "-b", "main"]);
+        run_git(&main, &["init", "-b", "main"]);
         fs::write(main.join("source"), "base").expect("source");
-        run(&main, &["add", "."]);
-        run(&main, &["commit", "-m", "base"]);
-        run(
+        run_git(&main, &["add", "."]);
+        run_git(&main, &["commit", "-m", "base"]);
+        run_git(
             &main,
             &[
                 "worktree",
@@ -679,13 +739,61 @@ mod tests {
             ],
         );
         fs::write(linked.join("source"), "unmerged").expect("source");
-        run(&linked, &["commit", "-am", "feature"]);
+        run_git(&linked, &["commit", "-am", "feature"]);
         let profile = crate::profile::Profile::new(true);
         assert!(
-            worktree_profiled(&linked, &Cancellation::default(), &profile)
+            worktree_profiled(&linked, &Cancellation::default(), &profile, None)
                 .expect("detector")
                 .is_none()
         );
         assert_eq!(profile.entry_count(8), 0);
+    }
+
+    #[test]
+    fn shared_merge_refs_leave_worktree_status_and_clean_validation_live() {
+        let tree = tempfile::tempdir().expect("fixture");
+        let main = tree.path().join("source");
+        let first = tree.path().join("candidate");
+        let second = tree.path().join("sibling");
+        fs::create_dir(&main).expect("repository");
+        run_git(&main, &["init", "-b", "main"]);
+        fs::write(main.join("source"), "base").expect("source");
+        run_git(&main, &["add", "."]);
+        run_git(&main, &["commit", "-m", "base"]);
+        fs::write(main.join("source"), "advanced").expect("source update");
+        run_git(&main, &["commit", "-am", "advance main"]);
+        for (name, path) in [("candidate", &first), ("sibling", &second)] {
+            run_git(
+                &main,
+                &["worktree", "add", "-b", name, path.to_str().unwrap()],
+            );
+        }
+        run_git(&main, &["tag", "candidate"]);
+        fs::write(second.join("untracked"), "local work").expect("dirty sibling");
+
+        let cancel = Cancellation::default();
+        let profile = Profile::new(true);
+        let merges = WorktreeMerges::default();
+        let candidate = worktree_profiled(&first, &cancel, &profile, Some(&merges))
+            .expect("first scan")
+            .expect("merged candidate");
+        assert!(
+            worktree_profiled(&second, &cancel, &profile, Some(&merges))
+                .expect("second scan")
+                .is_none()
+        );
+        assert_eq!(profile.entry_count(11), 1);
+        assert_eq!(profile.entry_count(8), 2);
+
+        let options = Options::new(tree.path().to_owned(), tree.path().to_owned());
+        validate(&options, &candidate).expect("fresh merge authorizes candidate");
+        run_git(&main, &["tag", "main"]);
+        run_git(&main, &["update-ref", "refs/heads/main", "HEAD^"]);
+        assert!(validate(&options, &candidate).is_err());
+        assert!(
+            worktree_profiled(&first, &cancel, &profile, Some(&WorktreeMerges::default()))
+                .expect("fresh repository snapshot")
+                .is_none()
+        );
     }
 }

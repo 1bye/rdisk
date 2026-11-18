@@ -210,6 +210,7 @@ fn scan_with(
         matched: Mutex::new(BTreeSet::new()),
         pins: Mutex::new(std::collections::BTreeSet::new()),
         activity: walk::ActivityCache::default(),
+        worktree_merges: managed::WorktreeMerges::default(),
         previous: observations.as_deref(),
         branches: Mutex::new(HashSet::new()),
         pin_paths: Mutex::new(BTreeMap::new()),
@@ -494,6 +495,7 @@ struct Scan<'a, F> {
     matched: Mutex<BTreeSet<PathBuf>>,
     pins: Mutex<std::collections::BTreeSet<String>>,
     activity: walk::ActivityCache,
+    worktree_merges: managed::WorktreeMerges,
     previous: Option<&'a index::Observations>,
     branches: Mutex<HashSet<PathBuf>>,
     pin_paths: Mutex<BTreeMap<PathBuf, BTreeSet<String>>>,
@@ -833,7 +835,12 @@ impl<F: Fn(ScanEvent) + Sync> Scan<'_, F> {
             && fs::symlink_metadata(directory.join(".git")).is_ok_and(|m| m.is_file())
         {
             let _span = self.profile.span(7, directory);
-            match managed::worktree_profiled(directory, self.cancellation, self.profile) {
+            match managed::worktree_profiled(
+                directory,
+                self.cancellation,
+                self.profile,
+                Some(&self.worktree_merges),
+            ) {
                 Ok(Some(mut item)) => {
                     item.stale = item.activity.is_some_and(|time| {
                         self.options.now.saturating_sub(time)
