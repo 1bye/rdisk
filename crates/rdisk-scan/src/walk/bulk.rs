@@ -1,14 +1,17 @@
-//! APFS allocation measurement. Callers retry with portable metadata on any error.
+//! APFS discovery and allocation measurement with portable fallbacks.
 
-use super::{Allocation, Bytes, Cancellation};
+use super::{Allocation, Bytes, Cancellation, DiscoveryEntry, EntryKind, Identity};
 use crate::profile::Profile;
 use std::{
-    ffi::CStr,
+    ffi::{CStr, OsStr},
     fs::{File, OpenOptions},
     io,
     os::{
         fd::{AsRawFd, FromRawFd},
-        unix::fs::{MetadataExt, OpenOptionsExt},
+        unix::{
+            ffi::OsStrExt,
+            fs::{MetadataExt, OpenOptionsExt},
+        },
     },
     path::Path,
 };
@@ -24,13 +27,22 @@ const DIRECTORY_FLAGS: i32 = libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOE
 const REGULAR: u32 = 1;
 const DIRECTORY: u32 = 2;
 const SYMLINK: u32 = 5;
+const SF_FIRMLINK: u32 = 0x0080_0000;
+const ATTR_CMN_ERROR: u32 = 0x2000_0000; // sys/attr.h
+const DISCOVERY: u32 = COMMON | ATTR_CMN_ERROR | libc::ATTR_CMN_CHGTIME | libc::ATTR_CMN_FLAGS;
 
-pub(super) fn measure(path: &Path, cancel: &Cancellation, profile: &Profile) -> io::Result<Bytes> {
-    let _span = profile.span(6, path);
-    let dir = OpenOptions::new()
+fn open_directory(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
         .read(true)
         .custom_flags(DIRECTORY_FLAGS)
-        .open(path)?;
+        .open(path)
+}
+
+pub(crate) fn is_apfs(path: &Path) -> bool {
+    open_directory(path).is_ok_and(|dir| apfs(&dir).unwrap_or(false))
+}
+
+fn apfs(dir: &File) -> io::Result<bool> {
     let mut filesystem = std::mem::MaybeUninit::<libc::statfs>::uninit();
     // SAFETY: dir owns a valid descriptor and filesystem points to writable storage.
     if unsafe { libc::fstatfs(dir.as_raw_fd(), filesystem.as_mut_ptr()) } != 0 {
@@ -38,10 +50,15 @@ pub(super) fn measure(path: &Path, cancel: &Cancellation, profile: &Profile) -> 
     }
     // SAFETY: a successful fstatfs initialized the output.
     let filesystem = unsafe { filesystem.assume_init() };
-    if !filesystem
+    Ok(filesystem
         .f_fstypename
-        .starts_with(&b"apfs\0".map(|byte| byte as libc::c_char))
-    {
+        .starts_with(&b"apfs\0".map(|byte| byte as libc::c_char)))
+}
+
+pub(super) fn measure(path: &Path, cancel: &Cancellation, profile: &Profile) -> io::Result<Bytes> {
+    let _span = profile.span(6, path);
+    let dir = open_directory(path)?;
+    if !apfs(&dir)? {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "bulk sizing requires APFS",
@@ -74,19 +91,21 @@ fn integer(record: &[u8], offset: usize) -> io::Result<u32> {
     Ok(u32::from_ne_bytes(field(record, offset)?))
 }
 
-fn visit(
+fn records(
     dir: &File,
     cancel: &Cancellation,
-    allocation: &mut Allocation,
-    entries: &mut u64,
+    common: u32,
+    directory: u32,
+    file: u32,
+    mut read_record: impl FnMut(&[u8]) -> io::Result<()>,
 ) -> io::Result<()> {
     let mut attributes = libc::attrlist {
         bitmapcount: libc::ATTR_BIT_MAP_COUNT,
         reserved: 0,
-        commonattr: COMMON,
+        commonattr: common,
         volattr: 0,
-        dirattr: 0,
-        fileattr: FILE,
+        dirattr: directory,
+        fileattr: file,
         forkattr: 0,
     };
     let mut aligned = vec![0_u64; 4096];
@@ -124,73 +143,168 @@ fn visit(
             let len = integer(rest, 0)? as usize;
             let (record, next) = rest.split_at_checked(len).ok_or_else(invalid)?;
             rest = next;
-            // Length, five returned attribute bitmaps, then fields in Darwin packing order.
-            if integer(record, 4)? != COMMON || integer(record, 12)? != 0 {
+            read_record(record)?;
+        }
+    }
+}
+
+fn entry_name(record: &[u8]) -> io::Result<&CStr> {
+    let offset = usize::try_from(i32::from_ne_bytes(field(record, 24)?)).map_err(|_| invalid())?;
+    let start = 24usize.checked_add(offset).ok_or_else(invalid)?;
+    let length = integer(record, 28)? as usize;
+    let end = start.checked_add(length).ok_or_else(invalid)?;
+    let name = CStr::from_bytes_with_nul(record.get(start..end).ok_or_else(invalid)?)
+        .map_err(|_| invalid())?;
+    let bytes = name.to_bytes();
+    if bytes.is_empty() || bytes == b"." || bytes == b".." || bytes.contains(&b'/') {
+        return Err(invalid());
+    }
+    Ok(name)
+}
+
+pub(crate) fn discover(
+    path: &Path,
+    device: u64,
+    cancel: &Cancellation,
+) -> io::Result<Vec<DiscoveryEntry>> {
+    let dir = open_directory(path)?;
+    let mut entries = Vec::new();
+    records(
+        &dir,
+        cancel,
+        DISCOVERY,
+        libc::ATTR_DIR_MOUNTSTATUS,
+        0,
+        |record| {
+            // Darwin inserts ATTR_CMN_ERROR (and omits metadata) for failed entries.
+            if integer(record, 4)? != (DISCOVERY & !ATTR_CMN_ERROR)
+                || u64::from(integer(record, 32)?) != device
+            {
                 return Err(invalid());
             }
-            if u64::from(integer(record, 32)?) != allocation.device {
-                return Err(invalid());
-            }
-            let kind = integer(record, 36)?;
-            let inode = u64::from_ne_bytes(field(record, 40)?);
-            *entries += 1;
-            match kind {
-                REGULAR => {
-                    if integer(record, 16)? != FILE {
-                        return Err(invalid());
-                    }
-                    let links = integer(record, 48)?;
-                    let bytes = u64::try_from(i64::from_ne_bytes(field(record, 52)?))
-                        .map_err(|_| invalid())?;
-                    if links == 0 || inode == 0 || !bytes.is_multiple_of(512) {
-                        return Err(invalid());
-                    }
-                    allocation.file(inode, u64::from(links), bytes);
-                }
+            let kind = match integer(record, 36)? {
+                REGULAR => EntryKind::File,
                 DIRECTORY => {
-                    let offset = usize::try_from(i32::from_ne_bytes(field(record, 24)?))
-                        .map_err(|_| invalid())?;
-                    let start = 24usize.checked_add(offset).ok_or_else(invalid)?;
-                    let length = integer(record, 28)? as usize;
-                    let end = start.checked_add(length).ok_or_else(invalid)?;
-                    let name =
-                        CStr::from_bytes_with_nul(record.get(start..end).ok_or_else(invalid)?)
-                            .map_err(|_| invalid())?;
-                    let bytes = name.to_bytes();
-                    if bytes.is_empty() || bytes == b"." || bytes == b".." || bytes.contains(&b'/')
+                    if integer(record, 12)? != libc::ATTR_DIR_MOUNTSTATUS
+                        || integer(record, 68)? & libc::DIR_MNTSTATUS_MNTPOINT != 0
+                        || integer(record, 56)? & SF_FIRMLINK != 0
                     {
                         return Err(invalid());
                     }
-                    // SAFETY: the parent fd and NUL-terminated single component are valid.
-                    let fd = unsafe {
-                        libc::openat(
-                            dir.as_raw_fd(),
-                            name.as_ptr(),
-                            libc::O_RDONLY | DIRECTORY_FLAGS,
-                        )
-                    };
-                    if fd < 0 {
-                        return Err(io::Error::last_os_error());
-                    }
-                    // SAFETY: openat returned a new, exclusively owned fd.
-                    let child = unsafe { File::from_raw_fd(fd) };
-                    let metadata = child.metadata()?;
-                    if metadata.dev() != allocation.device || metadata.ino() != inode {
-                        return Err(invalid());
-                    }
-                    visit(&child, cancel, allocation, entries)?;
+                    EntryKind::Directory
                 }
-                SYMLINK => {}
-                _ => return Err(invalid()),
+                _ => EntryKind::Other,
+            };
+            let seconds = i64::from_ne_bytes(field(record, 40)?);
+            let nanos = i64::from_ne_bytes(field(record, 48)?);
+            let inode = u64::from_ne_bytes(field(record, 60)?);
+            if inode == 0 || !(0..1_000_000_000).contains(&nanos) {
+                return Err(invalid());
             }
+            entries.push(DiscoveryEntry {
+                name: OsStr::from_bytes(entry_name(record)?.to_bytes()).to_owned(),
+                kind: Ok(kind),
+                identity: Some(Identity {
+                    device,
+                    inode,
+                    changed_ns: i128::from(seconds) * 1_000_000_000 + i128::from(nanos),
+                }),
+            });
+            Ok(())
+        },
+    )?;
+    Ok(entries)
+}
+
+fn visit(
+    dir: &File,
+    cancel: &Cancellation,
+    allocation: &mut Allocation,
+    entries: &mut u64,
+) -> io::Result<()> {
+    records(dir, cancel, COMMON, 0, FILE, |record| {
+        // Length, five returned attribute bitmaps, then fields in Darwin packing order.
+        if integer(record, 4)? != COMMON || integer(record, 12)? != 0 {
+            return Err(invalid());
         }
-    }
+        if u64::from(integer(record, 32)?) != allocation.device {
+            return Err(invalid());
+        }
+        let kind = integer(record, 36)?;
+        let inode = u64::from_ne_bytes(field(record, 40)?);
+        *entries += 1;
+        match kind {
+            REGULAR => {
+                if integer(record, 16)? != FILE {
+                    return Err(invalid());
+                }
+                let links = integer(record, 48)?;
+                let bytes =
+                    u64::try_from(i64::from_ne_bytes(field(record, 52)?)).map_err(|_| invalid())?;
+                if links == 0 || inode == 0 || !bytes.is_multiple_of(512) {
+                    return Err(invalid());
+                }
+                allocation.file(inode, u64::from(links), bytes);
+            }
+            DIRECTORY => {
+                let name = entry_name(record)?;
+                // SAFETY: the parent fd and NUL-terminated single component are valid.
+                let fd = unsafe {
+                    libc::openat(
+                        dir.as_raw_fd(),
+                        name.as_ptr(),
+                        libc::O_RDONLY | DIRECTORY_FLAGS,
+                    )
+                };
+                if fd < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                // SAFETY: openat returned a new, exclusively owned fd.
+                let child = unsafe { File::from_raw_fd(fd) };
+                let metadata = child.metadata()?;
+                if metadata.dev() != allocation.device || metadata.ino() != inode {
+                    return Err(invalid());
+                }
+                visit(&child, cancel, allocation, entries)?;
+            }
+            SYMLINK => {}
+            _ => return Err(invalid()),
+        }
+        Ok(())
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::{Seek, SeekFrom, Write};
+
+    #[test]
+    fn apfs_discovery_preserves_entry_kinds_and_identities() {
+        use std::{fs, os::unix::ffi::OsStrExt};
+
+        let tree = tempfile::tempdir().expect("fixture");
+        let root = tree.path();
+        if !is_apfs(root) {
+            return;
+        }
+        fs::create_dir(root.join("source")).expect("directory");
+        fs::write(root.join("marker"), "fixture").expect("file");
+        fs::hard_link(root.join("marker"), root.join("hardlink")).expect("hardlink");
+        std::os::unix::fs::symlink(root.join("source"), root.join("symlink")).expect("symlink");
+        // APFS can reject non-UTF-8 names, so identity parity is tested for the names it accepts.
+        let long_name = [b'a'; 200];
+        fs::write(root.join(OsStr::from_bytes(&long_name)), "fixture").expect("long filename");
+        let device = fs::metadata(root).expect("root metadata").dev();
+        let entries = discover(root, device, &Cancellation::default()).expect("APFS discovery");
+        assert_eq!(entries.len(), 5);
+        for entry in entries {
+            let metadata = fs::symlink_metadata(root.join(entry.name)).expect("portable metadata");
+            assert!(entry.kind.expect("kind") == EntryKind::from(metadata.file_type()));
+            assert_eq!(entry.identity, Some(super::super::identity(&metadata)));
+        }
+        assert!(discover(root, device.wrapping_add(1), &Cancellation::default()).is_err());
+    }
 
     #[test]
     fn apfs_bulk_matches_portable_accounting() {

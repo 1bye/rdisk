@@ -25,6 +25,7 @@ fn state(count: usize) -> State {
                 inode: index as u64,
                 changed_ns: 0,
             },
+            docker_usage: Vec::new(),
         })
         .collect::<Vec<_>>();
     State {
@@ -37,15 +38,8 @@ fn state(count: usize) -> State {
     }
 }
 
-fn draw(cx: &mut gpui::TestAppContext, window: gpui::WindowHandle<DiskView>) {
-    cx.run_until_parked();
-    cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
-        .expect("draw fixture");
-}
-
-#[test]
-fn large_list_only_builds_the_viewport_and_preserves_its_anchor() {
-    let mut cx = gpui::TestAppContext::single();
+fn test_context() -> gpui::TestAppContext {
+    let cx = gpui::TestAppContext::single();
     cx.update(|cx| {
         rake::theme::install(cx, Theme::default());
         cx.text_system()
@@ -55,6 +49,18 @@ fn large_list_only_builds_the_viewport_and_preserves_its_anchor() {
             ])
             .expect("fixture fonts");
     });
+    cx
+}
+
+fn draw(cx: &mut gpui::TestAppContext, window: gpui::WindowHandle<DiskView>) {
+    cx.run_until_parked();
+    cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
+        .expect("draw fixture");
+}
+
+#[test]
+fn large_list_only_builds_the_viewport_and_preserves_its_anchor() {
+    let mut cx = test_context();
     let window = cx.open_window(gpui::size(px(860.), px(560.)), |_, cx| {
         DiskView::new(state(5000), cx)
     });
@@ -194,5 +200,45 @@ fn large_list_only_builds_the_viewport_and_preserves_its_anchor() {
                 .item_ix,
             0
         );
+    });
+}
+
+#[test]
+fn docker_usage_expands_the_existing_list_row() {
+    use rdisk_model::{DockerStorage, DockerUsage};
+
+    let mut cx = test_context();
+    let window = cx.open_window(gpui::size(px(740.), px(420.)), |_, cx| {
+        let mut fixture = state(1);
+        fixture.items[0].rule = "docker-cache".into();
+        DiskView::new(fixture, cx)
+    });
+    draw(&mut cx, window);
+    let before = cx.read(|cx| {
+        window
+            .read(cx)
+            .unwrap()
+            .list
+            .bounds_for_item(1)
+            .unwrap()
+            .size
+            .height
+    });
+    window
+        .update(&mut cx, |view, _, cx| {
+            let mut next = view.state.clone();
+            next.items[0].docker_usage.push(DockerUsage {
+                storage: DockerStorage::LocalVolumes,
+                bytes: Some(Bytes(80_000_000_000)),
+                total: Some(6),
+                active: Some(4),
+            });
+            view.set_state(next, cx);
+        })
+        .unwrap();
+    draw(&mut cx, window);
+    cx.read(|cx| {
+        let view = window.read(cx).unwrap();
+        assert!(view.list.bounds_for_item(1).unwrap().size.height >= before + px(22.));
     });
 }

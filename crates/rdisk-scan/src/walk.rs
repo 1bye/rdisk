@@ -14,7 +14,32 @@ use std::{
 };
 
 #[cfg(target_os = "macos")]
-mod bulk;
+pub(crate) mod bulk;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EntryKind {
+    File,
+    Directory,
+    Other,
+}
+
+impl From<fs::FileType> for EntryKind {
+    fn from(kind: fs::FileType) -> Self {
+        if kind.is_file() {
+            Self::File
+        } else if kind.is_dir() {
+            Self::Directory
+        } else {
+            Self::Other
+        }
+    }
+}
+
+pub(crate) struct DiscoveryEntry {
+    pub name: std::ffi::OsString,
+    pub kind: io::Result<EntryKind>,
+    pub identity: Option<Identity>,
+}
 
 /// Captures Unix identity, including change time rather than output modification time.
 pub fn identity(metadata: &fs::Metadata) -> Identity {

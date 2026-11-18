@@ -2,7 +2,7 @@
 //! Real: detectors, bounded subprocesses, and temporary trees.
 //! Doubles: rustup, simctl, and Docker command output. Requires: POSIX shell.
 
-use rdisk_model::{CleanAction, Selection};
+use rdisk_model::{Bytes, CleanAction, DockerStorage, Selection};
 use rdisk_scan::{Cancellation, Options, managed};
 use std::{
     collections::BTreeSet,
@@ -82,7 +82,31 @@ fn live_tool_detectors_require_fixture_evidence() {
         let docker = managed::docker(&options, &Cancellation::default()).expect("Docker evidence");
         assert_eq!(docker.len(), 1);
         assert_eq!(docker[0].bytes.0, 1_500_000_000);
+        let usage = &docker[0].docker_usage;
+        assert_eq!(usage.len(), 4);
+        let volumes = usage
+            .iter()
+            .find(|row| row.storage == DockerStorage::LocalVolumes)
+            .unwrap();
+        assert_eq!(volumes.bytes, Some(Bytes(2_750_000_000_000)));
+        assert_eq!((volumes.total, volumes.active), (Some(4), Some(2)));
+        assert!(
+            usage
+                .iter()
+                .any(|row| row.storage == DockerStorage::Containers && row.bytes.is_none())
+        );
         managed::validate(&options, &docker[0]).expect("live Docker revalidation");
+
+        write(&options.home.join("docker-read-only"), "fixture");
+        let inventory = managed::docker(&options, &Cancellation::default()).expect("usage only");
+        assert_eq!(inventory.len(), 1);
+        assert!(!inventory[0].cleanable());
+        assert_eq!(inventory[0].bytes, Bytes(0));
+        assert_eq!(inventory[0].docker_usage.len(), 4);
+        assert!(managed::validate(&options, &docker[0]).is_err());
+        let snapshot = rdisk_scan::scan(&options, &Cancellation::default(), |_| {})
+            .expect("scan with read-only Docker");
+        assert!(snapshot.contains(&inventory[0]));
         return;
     }
     let tree = tempfile::tempdir().expect("fixture");
@@ -149,7 +173,23 @@ fi
     let docker = bin.join("docker");
     write(
         &docker,
-        "#!/bin/sh\ncase \"$1 $2\" in\n 'context inspect') printf '%s\\n' 'unix:///fixture/docker.sock';;\n 'info --format') printf '%s\\n' \"$RDISK_MANAGED_FIXTURE_HOME/docker-root\";;\n 'system df') printf '%s\\n' '{\"Type\":\"Build Cache\",\"Reclaimable\":\"1.5GB (100%)\"}';;\n *) exit 1;;\nesac\n",
+        r#"#!/bin/sh
+case "$1 $2" in
+ 'context inspect') printf '%s\n' 'unix:///fixture/docker.sock';;
+ 'info --format') printf '%s\n' "$RDISK_MANAGED_FIXTURE_HOME/docker-root";;
+ 'system df')
+   cache='1.5GB (100%)'
+   if [ -f "$RDISK_MANAGED_FIXTURE_HOME/docker-read-only" ]; then
+     cache='0B'
+   fi
+   printf '%s\n' '{"Type":"Images","TotalCount":"4","Active":"2","Size":"500 MB","Reclaimable":"0B"}'
+   printf '%s\n' '{"Type":"Containers","TotalCount":"2","Active":"1","Size":"unknown","Reclaimable":"50GB"}'
+   printf '%s\n' '{"Type":"Local Volumes","TotalCount":"4","Active":"2","Size":"2.75TB","Reclaimable":"999GB"}'
+   printf '{"Type":"Build Cache","TotalCount":"7","Active":"2","Size":"2GB","Reclaimable":"%s"}\n' "$cache"
+   ;;
+ *) exit 1;;
+esac
+"#,
     );
     for path in [&rustup, &xcrun, &docker] {
         fs::set_permissions(path, fs::Permissions::from_mode(0o700)).expect("executable fixture");

@@ -10,7 +10,7 @@ pub use probe::command_output;
 pub use walk::{identity, measure, project_activity};
 
 use rayon::prelude::*;
-use rdisk_model::{Bytes, Category, CleanAction, Item, ScanEvent, Skipped, Tier, Tool};
+use rdisk_model::{Bytes, Category, CleanAction, Identity, Item, ScanEvent, Skipped, Tier, Tool};
 use rdisk_rules::{Detector, Rule, Staleness};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -23,6 +23,7 @@ use std::{
     },
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
+use walk::{DiscoveryEntry, EntryKind};
 
 /// Revision of the persisted scanner/rule contract. Cache values never authorize cleaning.
 const CACHE_REVISION: u32 = 2;
@@ -195,7 +196,16 @@ fn scan_with(
                 _ => None,
             })
             .collect(),
+        project_outputs: rules
+            .iter()
+            .filter_map(|rule| match rule.detector {
+                Detector::Project { outputs, .. } => Some(outputs.iter().copied()),
+                _ => None,
+            })
+            .flatten()
+            .collect(),
         simulator_storage: options.home.join("Library/Developer/CoreSimulator"),
+        toolchain_storage: options.home.join(".rustup/toolchains"),
         items: Mutex::new(BTreeMap::new()),
         matched: Mutex::new(BTreeSet::new()),
         pins: Mutex::new(std::collections::BTreeSet::new()),
@@ -255,7 +265,7 @@ fn scan_with(
         if metadata.file_type().is_symlink() {
             continue;
         }
-        let Some(item) = state.detect(&path, &metadata, &[]) else {
+        let Some(item) = state.detect(&path, metadata.is_dir(), identity(&metadata), &[]) else {
             continue;
         };
         if !state.reserve(&item.item) {
@@ -283,8 +293,12 @@ fn scan_with(
                 };
                 roots.par_iter().for_each(|root| {
                     if root.starts_with(&options.root) && safe_ancestry(&options.root, root) {
+                        #[cfg(target_os = "macos")]
+                        let bulk = walk::bulk::is_apfs(root);
+                        #[cfg(not(target_os = "macos"))]
+                        let bulk = false;
                         match fs::symlink_metadata(root) {
-                            Ok(m) => state.walk(root, identity(&m).device),
+                            Ok(m) => state.walk(root, identity(&m).device, bulk),
                             Err(error) => state.warn(root, error),
                         }
                     }
@@ -473,7 +487,9 @@ struct Scan<'a, F> {
     rules: &'a [Rule],
     file_parents: HashSet<PathBuf>,
     file_paths: HashSet<PathBuf>,
+    project_outputs: HashSet<&'static str>,
     simulator_storage: PathBuf,
+    toolchain_storage: PathBuf,
     items: Mutex<BTreeMap<PathBuf, Item>>,
     matched: Mutex<BTreeSet<PathBuf>>,
     pins: Mutex<std::collections::BTreeSet<String>>,
@@ -508,14 +524,15 @@ impl<F: Fn(ScanEvent) + Sync> Scan<'_, F> {
         reserve_path(&mut matched, &item.path)
     }
 
-    fn previous_item(&self, path: &Path, metadata: &fs::Metadata) -> Option<&Item> {
-        self.previous?.current_item(path, identity(metadata))
+    fn previous_item(&self, path: &Path, identity: Identity) -> Option<&Item> {
+        self.previous?.current_item(path, identity)
     }
 
     fn detect(
         &self,
         path: &Path,
-        metadata: &fs::Metadata,
+        is_dir: bool,
+        identity: Identity,
         siblings: &[String],
     ) -> Option<Detected> {
         let classification = self.profile.span(1, path);
@@ -523,18 +540,29 @@ impl<F: Fn(ScanEvent) + Sync> Scan<'_, F> {
             return None;
         }
         let relative = path.strip_prefix(&self.options.home).ok();
-        let rule = self.rules.iter().find(|rule| {
+        let project_output = is_dir
+            && !siblings.is_empty()
+            && path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| self.project_outputs.contains(name));
+        let has_candidates = project_output
+            || (is_dir && self.file_paths.contains(path))
+            || path
+                .parent()
+                .is_some_and(|parent| self.file_parents.contains(parent));
+        let rule = has_candidates.then(|| self.rules.iter().find(|rule| {
             let candidate=if matches!(rule.detector,Detector::Project {..}) {path.strip_prefix(&self.options.root).ok()} else {relative};
-            candidate.is_some_and(|candidate|rule.matches(candidate,siblings,metadata.is_dir()))
+            candidate.is_some_and(|candidate|rule.matches(candidate,siblings,is_dir))
                 && !relative.is_some_and(|relative|self.rules.iter().any(|specific|matches!(specific.detector,Detector::Exact(p) if Path::new(p).starts_with(relative) && Path::new(p)!=relative)))
-        });
+        })).flatten();
         let transcript = relative.and_then(rdisk_rules::transcript);
         let temporary = self
             .options
             .temporary
             .as_ref()
             .is_some_and(|p| path.parent() == Some(p.as_path()));
-        let shared = metadata.is_dir()
+        let shared = is_dir
             && path != self.options.home
             && !self.options.home.starts_with(path)
             && self.options.cargo_target.as_deref() == Some(path);
@@ -586,7 +614,7 @@ impl<F: Fn(ScanEvent) + Sync> Scan<'_, F> {
             Staleness::Project => {}
             Staleness::Untouched(days) => {
                 let cached = self
-                    .previous_item(path, metadata)
+                    .previous_item(path, identity)
                     .filter(|item| id != "os-temp" && item.rule == id)
                     .and_then(|item| item.activity.map(|time| Some((time, item.bytes))));
                 let measurement = cached.map(Ok).unwrap_or_else(|| {
@@ -622,7 +650,7 @@ impl<F: Fn(ScanEvent) + Sync> Scan<'_, F> {
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| path.display().to_string());
         if measured.is_none() {
-            measured = self.previous_item(path, metadata).map(|item| {
+            measured = self.previous_item(path, identity).map(|item| {
                 self.profile.entries(7, 1);
                 item.bytes
             });
@@ -640,7 +668,8 @@ impl<F: Fn(ScanEvent) + Sync> Scan<'_, F> {
                 stale,
                 regenerate: regenerate.into(),
                 action,
-                identity: identity(metadata),
+                identity,
+                docker_usage: Vec::new(),
             },
             measured,
         })
@@ -702,22 +731,7 @@ impl<F: Fn(ScanEvent) + Sync> Scan<'_, F> {
         (self.emit)(ScanEvent::Sized(item));
     }
 
-    fn file_candidate(&self, path: &Path) -> bool {
-        path.file_name()
-            .is_some_and(|name| name == "rust-toolchain" || name == "rust-toolchain.toml")
-            || self.file_paths.contains(path)
-            || path.parent().is_some_and(|parent| {
-                self.file_parents.contains(parent)
-                    || self.options.temporary.as_deref() == Some(parent)
-            })
-            || path
-                .strip_prefix(&self.options.home)
-                .ok()
-                .and_then(rdisk_rules::transcript)
-                .is_some()
-    }
-
-    fn walk(&self, directory: &Path, device: u64) {
+    fn walk(&self, directory: &Path, device: u64, bulk: bool) {
         if self.cancellation.is_cancelled()
             || (cfg!(target_os = "macos")
                 && (directory.starts_with(&self.simulator_storage)
@@ -788,38 +802,34 @@ impl<F: Fn(ScanEvent) + Sync> Scan<'_, F> {
             }
         }
         let discovery = self.profile.span(0, directory);
-        let entries = match fs::read_dir(directory) {
-            Ok(entries) => entries,
-            Err(error) => {
-                self.warn(directory, error);
-                return;
-            }
+        let Some(entries) = self.discovery_entries(directory, device, bulk) else {
+            return;
         };
-        let entries: Vec<_> = entries
-            .filter_map(|entry| match entry {
-                Ok(entry) => Some(entry),
-                Err(error) => {
-                    self.warn(directory, error);
-                    None
+        let mut siblings = Vec::new();
+        if entries.iter().any(|entry| {
+            matches!(entry.kind, Ok(EntryKind::Directory))
+                && entry
+                    .name
+                    .to_str()
+                    .is_some_and(|name| self.project_outputs.contains(name))
+        }) {
+            siblings.extend(entries.iter().filter_map(|entry| match entry.kind {
+                Ok(EntryKind::File) => Some(entry.name.to_string_lossy().into_owned()),
+                Ok(EntryKind::Directory)
+                    if entry.name.to_string_lossy().ends_with(".xcodeproj") =>
+                {
+                    Some(entry.name.to_string_lossy().into_owned())
                 }
-            })
-            .collect();
-        let siblings: Vec<_> = entries
-            .iter()
-            .filter(|entry| {
-                entry.file_type().is_ok_and(|kind| {
-                    kind.is_file()
-                        || (kind.is_dir()
-                            && entry.file_name().to_string_lossy().ends_with(".xcodeproj"))
-                })
-            })
-            .map(|e| e.file_name().to_string_lossy().into_owned())
-            .collect();
+                _ => None,
+            }));
+        }
         self.profile.entries(0, entries.len() as u64);
         drop(discovery);
         if self.options.external_tools
             && directory != self.options.root
-            && siblings.iter().any(|name| name == ".git")
+            && entries
+                .iter()
+                .any(|entry| entry.name == ".git" && matches!(entry.kind, Ok(EntryKind::File)))
             && fs::symlink_metadata(directory.join(".git")).is_ok_and(|m| m.is_file())
         {
             let _span = self.profile.span(7, directory);
@@ -842,65 +852,71 @@ impl<F: Fn(ScanEvent) + Sync> Scan<'_, F> {
                 Err(error) => self.warn(directory, error),
             }
         }
+        let temporary = self.options.temporary.as_deref() == Some(directory);
+        let scan_files = temporary || self.file_parents.contains(directory);
         entries.par_iter().for_each(|entry| {
             if self.cancellation.is_cancelled() {
                 return;
             }
-            let path = entry.path();
-            if self
-                .options
-                .temporary
-                .as_ref()
-                .is_some_and(|root| path.parent() == Some(root))
-                && entry
-                    .file_name()
-                    .to_str()
-                    .is_some_and(|name| name.starts_with("rdisk-probe-"))
-            {
-                return;
-            }
-            if path.to_str().is_none() {
+            let Some(name) = entry.name.to_str() else {
                 self.warn(
                     directory,
-                    format!("Kept non-UTF-8 filename: {:?}", entry.file_name()),
+                    format!("Kept non-UTF-8 filename: {:?}", entry.name),
                 );
                 return;
-            }
-            if path == self.options.home.join(".rustup/toolchains") {
-                return;
-            }
-            if recovery_item(&self.options.home, &path) {
-                return;
-            }
-            let discovery = self.profile.span(0, &path);
-            let kind = match entry.file_type() {
-                Ok(kind) => kind,
+            };
+            let kind = match &entry.kind {
+                Ok(kind) => *kind,
                 Err(error) => {
-                    self.warn(&path, error);
+                    self.warn(&directory.join(&entry.name), error);
                     return;
                 }
             };
-            if kind.is_symlink()
-                || (!kind.is_dir() && !kind.is_file())
-                || (kind.is_file() && !self.file_candidate(&path))
+            let pin_file = matches!(name, "rust-toolchain" | "rust-toolchain.toml");
+            if kind == EntryKind::Other
+                || (temporary && name.starts_with("rdisk-probe-"))
+                || (kind == EntryKind::File
+                    && !scan_files
+                    && !pin_file
+                    && !name.ends_with(".jsonl"))
             {
                 return;
             }
-            self.profile.entries(4, 1);
-            let metadata = match fs::symlink_metadata(&path) {
-                Ok(m) => m,
-                Err(e) => {
-                    self.warn(&path, e);
-                    return;
-                }
-            };
-            drop(discovery);
-            if metadata.file_type().is_symlink() || identity(&metadata).device != device {
+            let path = directory.join(name);
+            if path == self.toolchain_storage
+                || recovery_item(&self.options.home, &path)
+                || (kind == EntryKind::File
+                    && !scan_files
+                    && !pin_file
+                    && path
+                        .strip_prefix(&self.options.home)
+                        .ok()
+                        .and_then(rdisk_rules::transcript)
+                        .is_none())
+            {
                 return;
             }
-            if metadata.is_file()
-                && (entry.file_name() == "rust-toolchain"
-                    || entry.file_name() == "rust-toolchain.toml")
+            let (kind, entry_identity) = if let Some(entry_identity) = entry.identity {
+                (kind, entry_identity)
+            } else {
+                let _discovery = self.profile.span(0, &path);
+                self.profile.entries(4, 1);
+                match fs::symlink_metadata(&path) {
+                    Ok(metadata) => {
+                        let entry_identity = identity(&metadata);
+                        if metadata.file_type().is_symlink() || entry_identity.device != device {
+                            return;
+                        }
+                        (EntryKind::from(metadata.file_type()), entry_identity)
+                    }
+                    Err(error) => {
+                        self.warn(&path, error);
+                        return;
+                    }
+                }
+            };
+            if kind == EntryKind::File
+                && pin_file
                 && let Ok(mut pins) = self.pins.lock()
             {
                 let pin = managed::toolchain_pin(&path);
@@ -909,15 +925,67 @@ impl<F: Fn(ScanEvent) + Sync> Scan<'_, F> {
                     paths.insert(path.clone(), BTreeSet::from([pin]));
                 }
             }
-            if let Some(item) = self.detect(&path, &metadata, &siblings) {
+            if let Some(item) = self.detect(
+                &path,
+                kind == EntryKind::Directory,
+                entry_identity,
+                &siblings,
+            ) {
                 if self.reserve(&item.item) {
                     (self.emit)(ScanEvent::Found(item.item.clone()));
                     self.size(item);
                 }
-            } else if metadata.is_dir() && entry.file_name() != ".git" {
-                self.walk(&path, device);
+            } else if kind == EntryKind::Directory && entry.name != ".git" {
+                self.walk(&path, device, bulk);
             }
         });
+    }
+
+    fn discovery_entries(
+        &self,
+        directory: &Path,
+        device: u64,
+        bulk: bool,
+    ) -> Option<Vec<DiscoveryEntry>> {
+        let entries = match fs::read_dir(directory) {
+            Ok(entries) => entries,
+            Err(error) => {
+                self.warn(directory, error);
+                return None;
+            }
+        };
+        let entries: Vec<_> = entries
+            .filter_map(|entry| match entry {
+                Ok(entry) => Some(DiscoveryEntry {
+                    name: entry.file_name(),
+                    kind: entry.file_type().map(EntryKind::from),
+                    identity: None,
+                }),
+                Err(error) => {
+                    self.warn(directory, error);
+                    None
+                }
+            })
+            .collect();
+        #[cfg(target_os = "macos")]
+        if bulk && entries.len() >= 16 {
+            let directories = entries
+                .iter()
+                .filter(|entry| matches!(entry.kind, Ok(EntryKind::Directory)))
+                .count();
+            // An extra enumeration pays off when it replaces enough directory stats.
+            if directories >= 16
+                && directories >= entries.len().div_ceil(2)
+                && entries.iter().all(|entry| entry.kind.is_ok())
+                && let Ok(discovered) = walk::bulk::discover(directory, device, self.cancellation)
+            {
+                self.profile.entries(10, discovered.len() as u64);
+                return Some(discovered);
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = (device, bulk);
+        Some(entries)
     }
 }
 

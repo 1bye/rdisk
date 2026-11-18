@@ -512,7 +512,12 @@ impl DiskView {
             _ => "",
         };
         let theme = *rake::theme::current::<Theme>();
-        list_row([
+        let bytes = if item.cleanable() || item.docker_usage.is_empty() {
+            space_label(row.bytes())
+        } else {
+            String::new()
+        };
+        let line = list_row([
             gpui::div().into_any_element(),
             self.checkbox(format!("select-{}",item.id),item.category,format!("Select {}: {}",item.name,chip),(row.items.iter().filter(|i| i.cleanable()).map(|i|i.id.clone()).collect(),selected),true,cx),
             rake::view! {
@@ -534,9 +539,45 @@ impl DiskView {
                 </div>
             }.into_any_element(),
             rake::view! {<p style={move |s|s.w(px(76.)).text_size(px(11.)).text_color(if item.stale {theme.tier(Tier::Rebuild)} else {theme.hdd})}>{note}</p>}.into_any_element(),
-            rake::view! {<p style={|s|s.w_full().font_family("Geist Mono").text_size(px(12.)).text_color(theme.secondary).text_align(gpui::TextAlign::Right)}>{space_label(row.bytes())}</p>}.into_any_element(),
+            rake::view! {<p style={|s|s.w_full().font_family("Geist Mono").text_size(px(12.)).text_color(theme.secondary).text_align(gpui::TextAlign::Right)}>{bytes}</p>}.into_any_element(),
             gpui::div().into_any_element(),
-        ],28.).id(SharedString::from(format!("row-{}",item.id))).bg(theme.inset).into_any_element()
+        ],28.).id(SharedString::from(format!("row-{}",item.id))).bg(theme.inset).into_any_element();
+        if item.docker_usage.is_empty() {
+            return line;
+        }
+
+        let details = item.docker_usage.iter().map(|usage| {
+            let count = match (usage.active, usage.total) {
+                (Some(active), Some(total)) => format!("{active} of {total} active"),
+                (Some(active), None) => format!("{active} active"),
+                (None, Some(total)) => format!("{total} total"),
+                (None, None) => String::new(),
+            };
+            let size = usage.bytes.map_or_else(|| "Unknown".to_owned(), space_label);
+            rake::view! {
+                <div class="flex-row items-center" style={|s|s.h(px(22.)).gap(px(12.)).text_size(px(11.5)).text_color(theme.secondary)}>
+                    <p class="flex-1 min-w-0" ellipsis>{usage.storage.label()}</p>
+                    <p style={|s|s.text_color(theme.muted)}>{count}</p>
+                    <p style={|s|s.w(px(76.)).font_family("Geist Mono").text_align(gpui::TextAlign::Right)}>{size}</p>
+                </div>
+            }.into_any_element()
+        });
+        gpui::div()
+            .flex()
+            .flex_col()
+            .child(line)
+            .child(
+                gpui::div()
+                    .id(SharedString::from(format!("docker-usage-{}", item.id)))
+                    .aria_label("Docker-reported storage usage")
+                    .flex()
+                    .flex_col()
+                    .pl(px(66.))
+                    .pr(px(38.))
+                    .pb(px(6.))
+                    .children(details),
+            )
+            .into_any_element()
     }
 
     fn plan_sheet(&self, cx: &mut Context<Self>) -> gpui::AnyElement {

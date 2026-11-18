@@ -244,6 +244,7 @@ mod tests {
                 inode: 0,
                 changed_ns: 0,
             },
+            docker_usage: Vec::new(),
         }
     }
 

@@ -192,6 +192,45 @@ pub struct Identity {
     pub changed_ns: i128,
 }
 
+/// A storage category reported by Docker.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DockerStorage {
+    /// Image layers stored by the engine.
+    Images,
+    /// Container writable layers.
+    Containers,
+    /// Docker-managed local volumes.
+    LocalVolumes,
+    /// Build cache reported by the engine.
+    BuildCache,
+}
+
+impl DockerStorage {
+    /// Label for the Docker storage breakdown.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Images => "Images",
+            Self::Containers => "Containers",
+            Self::LocalVolumes => "Local volumes",
+            Self::BuildCache => "Build cache",
+        }
+    }
+}
+
+/// Read-only usage reported by Docker for one storage category.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DockerUsage {
+    /// Storage category.
+    pub storage: DockerStorage,
+    /// Engine-reported bytes, which can include data shared with other categories.
+    pub bytes: Option<Bytes>,
+    /// Number reported by the engine, when available.
+    pub total: Option<u64>,
+    /// Active count reported by the engine, when available.
+    pub active: Option<u64>,
+}
+
 /// A single matched subtree or file, never an overlapping parent/child pair.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Item {
@@ -219,6 +258,9 @@ pub struct Item {
     pub action: CleanAction,
     /// Filesystem identity recorded by the scanner.
     pub identity: Identity,
+    /// Docker-reported usage, separate from the row's cleanup estimate.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub docker_usage: Vec<DockerUsage>,
 }
 
 impl Item {

@@ -2,7 +2,7 @@
 
 use crate::{Cancellation, Options, command_output};
 use rayon::prelude::*;
-use rdisk_model::{Bytes, Category, CleanAction, Item, Tool};
+use rdisk_model::{Bytes, Category, CleanAction, DockerStorage, DockerUsage, Item, Tool};
 use std::{
     collections::BTreeSet,
     fs, io,
@@ -60,6 +60,7 @@ fn item(
         regenerate: rule.regenerate.into(),
         action: CleanAction::Tool(action),
         identity: crate::identity(&metadata),
+        docker_usage: Vec::new(),
     })
 }
 
@@ -318,7 +319,7 @@ pub(crate) fn simulator_inventory(
                     if !fs::symlink_metadata(path)?.is_file() {
                         return Err(io::Error::other("simulator runtime image is not a file"));
                     }
-                    inspect_simulator(
+                    inspect_item(
                         path.to_owned(),
                         "simulator-runtime",
                         format!("{name} runtime"),
@@ -337,12 +338,10 @@ pub(crate) fn simulator_inventory(
     found
 }
 
-fn inspect_simulator(path: PathBuf, rule: &str, name: String, bytes: Bytes) -> io::Result<Item> {
+fn inspect_item(path: PathBuf, rule: &str, name: String, bytes: Bytes) -> io::Result<Item> {
     let metadata = fs::symlink_metadata(&path)?;
     if metadata.file_type().is_symlink() {
-        return Err(io::Error::other(
-            "simulator inventory changed during sizing",
-        ));
+        return Err(io::Error::other("managed inventory path is a symlink"));
     }
     Ok(Item {
         id: format!("{rule}:{}", path.display()),
@@ -357,6 +356,7 @@ fn inspect_simulator(path: PathBuf, rule: &str, name: String, bytes: Bytes) -> i
         regenerate: String::new(),
         action: CleanAction::Inspect,
         identity: crate::identity(&metadata),
+        docker_usage: Vec::new(),
     })
 }
 
@@ -446,7 +446,7 @@ fn simulator_devices(
                     bytes,
                 )
             } else {
-                inspect_simulator(
+                inspect_item(
                     path.clone(),
                     "simulator-device",
                     format!("{name} simulator"),
@@ -519,47 +519,72 @@ pub fn docker(options: &Options, cancel: &Cancellation) -> io::Result<Vec<Item>>
         Command::new("docker").args(["system", "df", "--format", "{{json .}}"]),
         cancel,
     )?;
-    let mut bytes = 0u64;
-    for line in usage.lines() {
+    let mut breakdown = Vec::new();
+    let mut reclaimable = 0u64;
+    for line in usage.lines().filter(|line| !line.trim().is_empty()) {
         let row: serde_json::Value = serde_json::from_str(line)?;
-        if !row
-            .get("Type")
-            .and_then(serde_json::Value::as_str)
-            .is_some_and(|t| t == "Build Cache" || t == "Images")
+        let storage = match row.get("Type").and_then(serde_json::Value::as_str) {
+            Some("Images") => DockerStorage::Images,
+            Some("Containers") => DockerStorage::Containers,
+            Some("Local Volumes") => DockerStorage::LocalVolumes,
+            Some("Build Cache") => DockerStorage::BuildCache,
+            _ => continue,
+        };
+        if breakdown
+            .iter()
+            .any(|detail: &DockerUsage| detail.storage == storage)
         {
-            continue;
+            return Err(io::Error::other("duplicate Docker storage category"));
         }
-        if let Some(value) = row.get("Reclaimable").and_then(serde_json::Value::as_str) {
-            bytes = bytes.saturating_add(parse_size(value));
+        if matches!(storage, DockerStorage::Images | DockerStorage::BuildCache)
+            && let Some(value) = row["Reclaimable"].as_str().and_then(parse_size)
+        {
+            reclaimable = reclaimable.saturating_add(value.0);
         }
+        let count = |field: &str| {
+            row[field]
+                .as_u64()
+                .or_else(|| row[field].as_str()?.parse().ok())
+        };
+        breakdown.push(DockerUsage {
+            storage,
+            bytes: row["Size"].as_str().and_then(parse_size),
+            total: count("TotalCount"),
+            active: count("Active"),
+        });
     }
-    if bytes == 0 {
+    if breakdown.is_empty() {
         return Ok(Vec::new());
     }
-    Ok(vec![item(
-        root,
-        "docker-cache",
-        "Docker · unused images and build cache".into(),
-        Tool::Docker,
-        Bytes(bytes),
-    )?])
+    let mut result = if reclaimable == 0 {
+        inspect_item(root, "docker-usage", "Docker disk usage".into(), Bytes(0))?
+    } else {
+        item(
+            root,
+            "docker-cache",
+            "Docker · unused images and build cache".into(),
+            Tool::Docker,
+            Bytes(reclaimable),
+        )?
+    };
+    result.docker_usage = breakdown;
+    Ok(vec![result])
 }
 
-fn parse_size(value: &str) -> u64 {
-    let number: String = value
-        .chars()
-        .take_while(|c| c.is_ascii_digit() || *c == '.')
-        .collect();
-    let scale = if value[number.len()..].starts_with("GB") {
-        1_000_000_000.
-    } else if value[number.len()..].starts_with("MB") {
-        1_000_000.
-    } else if value[number.len()..].starts_with("kB") {
-        1_000.
-    } else {
-        1.
+fn parse_size(value: &str) -> Option<Bytes> {
+    let size = value.split('(').next()?.trim();
+    let unit = size.find(|c: char| !c.is_ascii_digit() && c != '.')?;
+    let scale = match size[unit..].trim() {
+        "B" => 1.,
+        "kB" | "KB" => 1_000.,
+        "MB" => 1_000_000.,
+        "GB" => 1_000_000_000.,
+        "TB" => 1_000_000_000_000.,
+        "PB" => 1_000_000_000_000_000.,
+        _ => return None,
     };
-    (number.parse::<f64>().unwrap_or_default() * scale) as u64
+    let bytes = size[..unit].parse::<f64>().ok()? * scale;
+    (bytes < u64::MAX as f64).then(|| Bytes(bytes.round() as u64))
 }
 
 /// Re-checks live evidence before a tool-owned plan or operation is accepted.
@@ -596,7 +621,7 @@ pub fn validate(options: &Options, item: &Item) -> io::Result<()> {
         }
         ("docker-cache", CleanAction::Tool(Tool::Docker)) => docker(options, &cancel)?
             .iter()
-            .any(|candidate| candidate.path == item.path),
+            .any(|candidate| candidate.path == item.path && candidate.action == item.action),
         _ => false,
     };
     if valid {
