@@ -2,6 +2,7 @@
 //! Real: detectors, bounded subprocesses, and temporary trees.
 //! Doubles: rustup, simctl, and Docker command output. Requires: POSIX shell.
 
+use rdisk_model::{CleanAction, Selection};
 use rdisk_scan::{Cancellation, Options, managed};
 use std::{
     collections::BTreeSet,
@@ -20,7 +21,8 @@ fn write(path: &Path, content: &str) {
 fn live_tool_detectors_require_fixture_evidence() {
     if let Some(home) = std::env::var_os("RDISK_MANAGED_FIXTURE_HOME") {
         let home = fs::canonicalize(PathBuf::from(home)).expect("canonical fixture");
-        let options = Options::new(home.clone(), home);
+        let mut options = Options::new(home.clone(), home);
+        options.external_tools = true;
         let pins = BTreeSet::from(["pinned".into()]);
         let toolchains =
             managed::toolchains(&options, &pins, &Cancellation::default()).expect("toolchains");
@@ -31,6 +33,51 @@ fn live_tool_detectors_require_fixture_evidence() {
         assert_eq!(simulators.len(), usize::from(cfg!(target_os = "macos")));
         if let Some(simulator) = simulators.first() {
             assert_eq!(simulator.name, "Unavailable fixture");
+            let cancel = Cancellation::default();
+            let mut scanner = rdisk_scan::Scanner::default();
+            let inventory = scanner
+                .scan(&options, &cancel, |_| {})
+                .expect("scan inventory");
+            let read_only: Vec<_> = inventory
+                .iter()
+                .filter(|item| item.action == CleanAction::Inspect)
+                .collect();
+            assert_eq!(read_only.len(), 2);
+            assert!(read_only.iter().all(|i| i.bytes.0 > 0 && !i.preselected()));
+            assert!(read_only.iter().any(|i| i.rule == "simulator-runtime"));
+            assert!(read_only.iter().any(|i| i.rule == "simulator-device"));
+            assert!(inventory.iter().any(|i| i == simulator));
+            assert!(!inventory.iter().any(|i| i.rule == "rust"));
+            let selected = Selection(read_only.iter().map(|i| i.id.clone()).collect());
+            assert_eq!(selected.bytes(&inventory).0, 0);
+            assert_eq!(
+                selected.reconciled(&inventory, &inventory),
+                Selection::default()
+            );
+            let device = read_only
+                .iter()
+                .find(|i| i.rule == "simulator-device")
+                .unwrap();
+            fs::write(device.path.join("project/target/build"), vec![1; 65536])
+                .expect("grow nested simulator data");
+            let started = std::time::Instant::now();
+            while !scanner.needs_refresh() && started.elapsed() < std::time::Duration::from_secs(3)
+            {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            assert!(scanner.needs_refresh());
+            let refreshed = scanner
+                .scan(&options, &cancel, |_| {})
+                .expect("simulator refresh");
+            assert!(
+                refreshed
+                    .iter()
+                    .any(|item| item.id == device.id && item.bytes > device.bytes)
+            );
+            assert_eq!(
+                refreshed,
+                rdisk_scan::scan(&options, &cancel, |_| {}).expect("fresh inventory")
+            );
         }
         let docker = managed::docker(&options, &Cancellation::default()).expect("Docker evidence");
         assert_eq!(docker.len(), 1);
@@ -64,7 +111,13 @@ fn live_tool_detectors_require_fixture_evidence() {
     let xcrun = bin.join("xcrun");
     write(
         &xcrun,
-        "#!/bin/sh\nprintf '%s\\n' '{\"devices\":{\"fixture\":[{\"isAvailable\":false,\"state\":\"Shutdown\",\"udid\":\"00000000-0000-0000-0000-000000000001\",\"name\":\"Unavailable fixture\"},{\"isAvailable\":true,\"state\":\"Shutdown\",\"udid\":\"00000000-0000-0000-0000-000000000002\",\"name\":\"Keep\"}]}}'\n",
+        r#"#!/bin/sh
+if [ "$2" = runtime ]; then
+  printf '{"fixture":{"path":"%s/Library/Developer/CoreSimulator/Images/fixture.dmg","runtimeIdentifier":"com.apple.CoreSimulator.SimRuntime.iOS-26-0"},"outside":{"path":"%s/outside.dmg"}}\n' "$RDISK_MANAGED_FIXTURE_HOME" "$RDISK_MANAGED_FIXTURE_HOME"
+else
+  printf '%s\n' '{"devices":{"fixture":[{"isAvailable":false,"state":"Shutdown","udid":"00000000-0000-0000-0000-000000000001","name":"Unavailable fixture"},{"isAvailable":true,"state":"Booted","udid":"00000000-0000-0000-0000-000000000002","name":"Keep"}]}}'
+fi
+"#,
     );
     for id in [
         "00000000-0000-0000-0000-000000000001",
@@ -78,6 +131,15 @@ fn live_tool_detectors_require_fixture_evidence() {
             "device fixture",
         );
     }
+    let sim = home.join("Library/Developer/CoreSimulator");
+    write(&sim.join("Images/fixture.dmg"), "image fixture");
+    write(&home.join("outside.dmg"), "outside fixture");
+    let device_data = sim.join("Devices/00000000-0000-0000-0000-000000000002");
+    write(&device_data.join("project/Cargo.toml"), "[package]");
+    write(
+        &device_data.join("project/target/build"),
+        "embedded project",
+    );
     write(&home.join(".docker/config.json"), "{}");
     write(
         &home.join("Library/Containers/com.docker.docker/Data/vms/0/data/Docker.raw"),
@@ -98,7 +160,10 @@ fn live_tool_detectors_require_fixture_evidence() {
             "live_tool_detectors_require_fixture_evidence",
             "--nocapture",
         ])
-        .env("RDISK_MANAGED_FIXTURE_HOME", home)
+        .env(
+            "RDISK_MANAGED_FIXTURE_HOME",
+            fs::canonicalize(home).expect("canonical home"),
+        )
         .env_remove("RUSTUP_TOOLCHAIN")
         .env_remove("DOCKER_HOST")
         .env_remove("DOCKER_CONTEXT")

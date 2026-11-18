@@ -196,6 +196,9 @@ impl Cleaner {
                 // Re-measure every matched subtree so mount points and special files cannot slip in.
                 let bytes = rdisk_scan::measure(&item.path, &Cancellation::default())?;
                 match &item.action {
+                    CleanAction::Inspect => {
+                        return Err(io::Error::other("read-only inventory item"));
+                    }
                     CleanAction::Trash => {
                         self.journal.trash(&item.path, item.identity)?;
                         report.trashed.0 = report.trashed.0.saturating_add(bytes.0);
@@ -230,6 +233,9 @@ impl Cleaner {
 }
 
 fn validate(options: &Options, item: &Item) -> io::Result<()> {
+    if !item.cleanable() {
+        return Err(io::Error::other("read-only inventory item"));
+    }
     let normalized = Options {
         root: fs::canonicalize(&options.root)?,
         home: fs::canonicalize(&options.home)?,

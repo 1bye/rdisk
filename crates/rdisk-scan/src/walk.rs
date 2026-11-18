@@ -13,6 +13,9 @@ use std::{
     time::UNIX_EPOCH,
 };
 
+#[cfg(target_os = "macos")]
+mod bulk;
+
 /// Captures Unix identity, including change time rather than output modification time.
 pub fn identity(metadata: &fs::Metadata) -> Identity {
     Identity {
@@ -31,10 +34,22 @@ pub fn identity(metadata: &fs::Metadata) -> Identity {
 /// # Errors
 /// Returns metadata, traversal, cancellation or unexpected-device errors.
 pub fn measure(path: &Path, cancellation: &Cancellation) -> io::Result<Bytes> {
-    measure_profiled(path, cancellation, &crate::profile::Profile::new(false))
+    measure_portable(path, cancellation, &crate::profile::Profile::new(false))
 }
 
 pub(crate) fn measure_profiled(
+    path: &Path,
+    cancellation: &Cancellation,
+    profile: &crate::profile::Profile,
+) -> io::Result<Bytes> {
+    #[cfg(target_os = "macos")]
+    if let Ok(bytes) = bulk::measure(path, cancellation, profile) {
+        return Ok(bytes);
+    }
+    measure_portable(path, cancellation, profile)
+}
+
+fn measure_portable(
     path: &Path,
     cancellation: &Cancellation,
     profile: &crate::profile::Profile,
@@ -75,21 +90,27 @@ impl Allocation {
             ));
         }
         if metadata.is_file() {
-            if metadata.nlink() == 1 {
-                self.single_bytes = self
-                    .single_bytes
-                    .saturating_add(metadata.blocks().saturating_mul(512));
-                return Ok(());
-            }
-            let entry = self
-                .files
-                .entry((metadata.dev(), metadata.ino()))
-                .or_insert((metadata.blocks().saturating_mul(512), metadata.nlink(), 0));
-            entry.2 += 1;
+            self.file(
+                metadata.ino(),
+                metadata.nlink(),
+                metadata.blocks().saturating_mul(512),
+            );
         } else if !metadata.is_dir() && !metadata.file_type().is_symlink() {
             return Err(io::Error::other("matched path contains a special file"));
         }
         Ok(())
+    }
+
+    fn file(&mut self, inode: u64, links: u64, bytes: u64) {
+        if links == 1 {
+            self.single_bytes = self.single_bytes.saturating_add(bytes);
+        } else {
+            let entry = self
+                .files
+                .entry((self.device, inode))
+                .or_insert((bytes, links, 0));
+            entry.2 += 1;
+        }
     }
 
     fn bytes(self) -> Bytes {

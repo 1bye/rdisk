@@ -34,7 +34,7 @@ pub(crate) struct Profile {
     started: Instant,
     nanos: [AtomicU64; 14],
     calls: [AtomicU64; 14],
-    entries: [AtomicU64; 9],
+    entries: [AtomicU64; 10],
     slowest: Mutex<Vec<SlowOperation>>,
     status: Mutex<&'static str>,
 }
@@ -163,6 +163,7 @@ impl Drop for Profile {
             "reused_branches",
             "reused_sizes",
             "git_status",
+            "bulk_size",
         ]
         .into_iter()
         .enumerate()

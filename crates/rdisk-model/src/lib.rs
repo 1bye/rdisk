@@ -170,9 +170,11 @@ pub enum Tool {
     Worktree,
 }
 
-/// An action selected by the rule catalog.
+/// The operation available for a scan result.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub enum CleanAction {
+    /// Inventory only. This item cannot appear in a clean plan.
+    Inspect,
     /// Move the matched path to the user's Trash.
     Trash,
     /// Run the tool's supported cleaner; this operation cannot be undone.
@@ -197,7 +199,7 @@ pub struct Item {
     pub id: String,
     /// Catalog rule responsible for this item.
     pub rule: String,
-    /// Exact absolute path affected by cleaning.
+    /// Absolute path that accounts for this result.
     pub path: PathBuf,
     /// Project or application name.
     pub name: String,
@@ -205,7 +207,7 @@ pub struct Item {
     pub category: Category,
     /// Recovery risk.
     pub tier: Tier,
-    /// Allocated unique bytes whose links are entirely inside this match.
+    /// Allocated bytes attributed to this item.
     pub bytes: Bytes,
     /// Latest source/commit activity, as Unix seconds. None means unknown.
     pub activity: Option<u64>,
@@ -220,9 +222,14 @@ pub struct Item {
 }
 
 impl Item {
+    /// Whether the catalog allows this item to be selected for cleanup.
+    pub fn cleanable(&self) -> bool {
+        self.action != CleanAction::Inspect
+    }
+
     /// Review items are never selected by automatic cleaning.
     pub fn preselected(&self) -> bool {
-        self.tier == Tier::Safe || (self.tier == Tier::Rebuild && self.stale)
+        self.cleanable() && (self.tier == Tier::Safe || (self.tier == Tier::Rebuild && self.stale))
     }
 }
 
@@ -236,6 +243,7 @@ impl Selection {
         Self(
             current
                 .iter()
+                .filter(|item| item.cleanable())
                 .filter(|item| {
                     match previous
                         .iter()
@@ -268,7 +276,7 @@ impl Selection {
         Bytes(
             items
                 .iter()
-                .filter(|i| self.0.contains(&i.id))
+                .filter(|i| i.cleanable() && self.0.contains(&i.id))
                 .fold(0u64, |n, i| n.saturating_add(i.bytes.0)),
         )
     }
@@ -421,4 +429,4 @@ pub enum Response {
 }
 
 /// Current wire protocol revision. Incompatible peers must refuse operations.
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;

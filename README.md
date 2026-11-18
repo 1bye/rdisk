@@ -17,6 +17,7 @@ Choose a disk, expand a category, and change its selection. **Clean** first show
 - Review items—including transcripts, models, archives, backups, downloads, and editor workspace history—always start unselected.
 - The default action moves matched data to the OS Trash. Undo survives restart and refuses to overwrite recreated output. Moving to Trash does **not** free disk space until it is emptied.
 - uv and pnpm use their supported cache cleaners. Git worktrees, unused toolchains, unavailable simulators, and Docker use their own tools. These operations cannot be undone and are identified in the plan.
+- Installed simulator devices and backing runtime images appear under Developer. Read-only entries show allocated storage and are excluded from the cleanup total.
 - Open paths are skipped. An unavailable in-use check fails closed. The open-file inventory is a snapshot; another process can open a file afterward. Symlinks are not followed, mounted subtrees are rejected during sizing, and names outside rules cannot be supplied to `clean.run`.
 - Hardlinks with references outside a match count as zero reclaimable bytes. Sizes use allocated blocks; APFS clones/compression and Docker estimates can differ from eventual reclaimed capacity.
 - Protected folders produce an inline Full Disk Access message. **Allow** opens System Settings; scanning the remaining folders continues.
@@ -64,6 +65,8 @@ Protocol types live in `rdisk-model`. For an isolated session, pass `--home`, `-
 Use **Add disk or SSH host**, enter an SSH alias or `user@host`, then connect. System `ssh` honors your config, agent, and ControlMaster. Batch mode requires the host key and authentication to work already.
 
 A matching preinstalled agent is used first. With the approved upload policy, a missing/outdated agent is uploaded atomically to `~/.local/share/rdisk/bin/rdisk-agent`. OS/architecture detection selects the binary; unsupported targets fail with a build instruction. Remote scans and cleans use the same selection, exact-plan review, and confirmation UI. Cancel terminates SSH; reconnect to continue.
+
+Simulator inventory uses protocol 3. Rebuild the bundled agents before packaging a desktop build with this feature.
 
 Build upload binaries:
 

@@ -3,7 +3,7 @@
 //! Requires: Unix.
 
 use rdisk_clean::{Cleaner, InUse};
-use rdisk_model::Selection;
+use rdisk_model::{CleanAction, Selection};
 use rdisk_scan::{Cancellation, Options};
 use std::{fs, os::unix::fs::symlink};
 
@@ -17,6 +17,19 @@ fn fixture() -> (tempfile::TempDir, Options, Vec<rdisk_model::Item>, Cleaner) {
     let cleaner =
         Cleaner::new(root.join("state/journal.json"), root.join("trash")).expect("cleaner");
     (tree, options, items, cleaner)
+}
+
+#[test]
+fn explicitly_selected_inventory_cannot_be_planned() {
+    let (_tree, options, mut items, mut cleaner) = fixture();
+    let id = items[0].id.clone();
+    items[0].action = CleanAction::Inspect;
+    let selection = Selection([id].into());
+    let error = cleaner
+        .plan(&options, &items, &selection)
+        .expect_err("read-only");
+    assert!(error.to_string().contains("read-only"));
+    assert!(items[0].path.exists());
 }
 
 #[test]

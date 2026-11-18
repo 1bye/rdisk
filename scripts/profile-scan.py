@@ -45,7 +45,7 @@ def operation(value,timeout=30):
 summary={'label':args.label,'home':args.home,'started_utc':time.strftime('%Y-%m-%dT%H:%M:%SZ',time.gmtime()),'runs':[]}
 try:
  start=time.perf_counter();hello=operation({'command':'hello'})
- assert hello[0]['response']=='hello' and hello[0]['data']['protocol'] in (1,2)
+ assert hello[0]['response']=='hello' and hello[0]['data']['protocol'] in (1,2,3)
  summary['agent']=hello[0]['data'];summary['handshake_s']=time.perf_counter()-start
  volumes=operation({'command':'volumes'})[0]['data']
  home=Path(args.home)

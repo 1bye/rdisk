@@ -1,6 +1,7 @@
-//! Live tool evidence for worktrees, toolchains, unavailable simulators, and Docker.
+//! Live tool evidence for worktrees, toolchains, simulators, and Docker.
 
 use crate::{Cancellation, Options, command_output};
+use rayon::prelude::*;
 use rdisk_model::{Bytes, Category, CleanAction, Item, Tool};
 use std::{
     collections::BTreeSet,
@@ -247,8 +248,131 @@ pub fn toolchain_pin(path: &Path) -> String {
 /// # Errors
 /// Returns simctl or malformed JSON errors. Missing simulator storage returns no items.
 pub fn simulators(options: &Options, cancel: &Cancellation) -> io::Result<Vec<Item>> {
+    simulator_devices(options, cancel, None, None, &|_, _| {})
+}
+
+pub(crate) fn simulator_inventory(
+    options: &Options,
+    cancel: &Cancellation,
+    profile: &crate::profile::Profile,
+    previous: Option<&crate::index::Observations>,
+    warn: impl Fn(&Path, io::Error) + Sync,
+) -> Vec<Item> {
+    if !cfg!(target_os = "macos") {
+        return Vec::new();
+    }
+    let base = options.home.join("Library/Developer/CoreSimulator");
+    let system = Path::new("/Library/Developer/CoreSimulator");
+    let assets = Path::new("/System/Library/AssetsV2");
+    let mut found = match simulator_devices(options, cancel, Some(profile), previous, &warn) {
+        Ok(items) => items,
+        Err(error) => {
+            warn(&base, error);
+            Vec::new()
+        }
+    };
+    if cancel.is_cancelled()
+        || ![base.as_path(), system]
+            .iter()
+            .any(|path| path.starts_with(&options.root) && path.is_dir())
+    {
+        return found;
+    }
+    let runtimes = text(
+        Command::new("xcrun").args(["simctl", "runtime", "list", "-j"]),
+        cancel,
+    )
+    .and_then(|output| {
+        serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&output)
+            .map_err(io::Error::from)
+    });
+    match runtimes {
+        Ok(runtimes) => {
+            for runtime in runtimes.values() {
+                let Some(path) = runtime.get("path").and_then(serde_json::Value::as_str) else {
+                    continue;
+                };
+                let path = Path::new(path);
+                if !path.starts_with(&options.root)
+                    || !(path.starts_with(&base)
+                        || path.starts_with(system)
+                        || path.strip_prefix(assets).ok().is_some_and(|relative| {
+                            relative.components().next().is_some_and(|component| {
+                                component.as_os_str().to_str().is_some_and(|name| {
+                                    name.starts_with("com_apple_MobileAsset_")
+                                        && name.ends_with("SimulatorRuntime")
+                                })
+                            })
+                        }))
+                    || path.extension().is_none_or(|ext| ext != "dmg")
+                    || !crate::safe_ancestry(&options.root, path)
+                {
+                    continue;
+                }
+                let name = runtime
+                    .get("runtimeIdentifier")
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(|id| id.split('.').next_back())
+                    .unwrap_or("Simulator");
+                let result = (|| {
+                    if !fs::symlink_metadata(path)?.is_file() {
+                        return Err(io::Error::other("simulator runtime image is not a file"));
+                    }
+                    inspect_simulator(
+                        path.to_owned(),
+                        "simulator-runtime",
+                        format!("{name} runtime"),
+                        crate::walk::measure_profiled(path, cancel, profile)?,
+                    )
+                })();
+                match result {
+                    Ok(item) => found.push(item),
+                    Err(error) => warn(path, error),
+                }
+            }
+        }
+        Err(error) if !cancel.is_cancelled() => warn(&base, error),
+        Err(_) => {}
+    }
+    found
+}
+
+fn inspect_simulator(path: PathBuf, rule: &str, name: String, bytes: Bytes) -> io::Result<Item> {
+    let metadata = fs::symlink_metadata(&path)?;
+    if metadata.file_type().is_symlink() {
+        return Err(io::Error::other(
+            "simulator inventory changed during sizing",
+        ));
+    }
+    Ok(Item {
+        id: format!("{rule}:{}", path.display()),
+        rule: rule.into(),
+        path,
+        name,
+        category: Category::Developer,
+        tier: rdisk_model::Tier::Review,
+        bytes,
+        activity: None,
+        stale: false,
+        regenerate: String::new(),
+        action: CleanAction::Inspect,
+        identity: crate::identity(&metadata),
+    })
+}
+
+fn simulator_devices(
+    options: &Options,
+    cancel: &Cancellation,
+    profile: Option<&crate::profile::Profile>,
+    previous: Option<&crate::index::Observations>,
+    warn: &(impl Fn(&Path, io::Error) + Sync),
+) -> io::Result<Vec<Item>> {
     let root = options.home.join("Library/Developer/CoreSimulator/Devices");
-    if !cfg!(target_os = "macos") || !root.is_dir() {
+    if !cfg!(target_os = "macos")
+        || !root.starts_with(&options.root)
+        || !crate::safe_ancestry(&options.root, &root)
+        || !root.is_dir()
+    {
         return Ok(Vec::new());
     }
     let output = text(
@@ -259,45 +383,90 @@ pub fn simulators(options: &Options, cancel: &Cancellation) -> io::Result<Vec<It
         cancel,
     )?;
     let json: serde_json::Value = serde_json::from_str(&output)?;
-    let mut found = Vec::new();
-    if let Some(devices) = json.get("devices").and_then(serde_json::Value::as_object) {
-        for device in devices
-            .values()
-            .filter_map(serde_json::Value::as_array)
-            .flatten()
-        {
-            if device
-                .get("isAvailable")
-                .and_then(serde_json::Value::as_bool)
-                != Some(false)
-                || device.get("state").and_then(serde_json::Value::as_str) != Some("Shutdown")
-            {
-                continue;
-            }
-            let Some(id) = device.get("udid").and_then(serde_json::Value::as_str) else {
-                continue;
-            };
-            if id.len() != 36 || !id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') {
-                continue;
-            }
-            let path = root.join(id);
-            if !path.starts_with(&options.root) || !crate::safe_ancestry(&options.root, &path) {
-                continue;
-            }
-            found.push(item(
-                path.clone(),
-                "simulator-unavailable",
-                device
-                    .get("name")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or(id)
-                    .into(),
-                Tool::Simulators(id.into()),
-                crate::measure(&path, cancel)?,
-            )?);
+    let devices = json
+        .get("devices")
+        .and_then(serde_json::Value::as_object)
+        .into_iter()
+        .flat_map(|devices| devices.values())
+        .filter_map(serde_json::Value::as_array)
+        .flatten();
+    let measure = |device: &serde_json::Value| -> Option<io::Result<Item>> {
+        if cancel.is_cancelled() {
+            return None;
         }
+        let unavailable = device
+            .get("isAvailable")
+            .and_then(serde_json::Value::as_bool)
+            == Some(false)
+            && device.get("state").and_then(serde_json::Value::as_str) == Some("Shutdown");
+        if !unavailable && profile.is_none() {
+            return None;
+        }
+        let id = device.get("udid").and_then(serde_json::Value::as_str)?;
+        if id.len() != 36 || !id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') {
+            return None;
+        }
+        let path = root.join(id);
+        if !path.starts_with(&options.root) || !crate::safe_ancestry(&options.root, &path) {
+            return None;
+        }
+        let result = (|| {
+            let metadata = fs::symlink_metadata(&path)?;
+            if !metadata.is_dir() {
+                return Err(io::Error::other("simulator device is not a directory"));
+            }
+            let name = device
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or(id);
+            let bytes = if let Some(profile) = profile {
+                if let Some(cached) = previous
+                    .and_then(|previous| previous.current_item(&path, crate::identity(&metadata)))
+                    .filter(|item| {
+                        matches!(
+                            item.rule.as_str(),
+                            "simulator-device" | "simulator-unavailable"
+                        )
+                    })
+                {
+                    profile.entries(7, 1);
+                    cached.bytes
+                } else {
+                    crate::walk::measure_profiled(&path, cancel, profile)?
+                }
+            } else {
+                crate::measure(&path, cancel)?
+            };
+            if unavailable {
+                item(
+                    path.clone(),
+                    "simulator-unavailable",
+                    name.into(),
+                    Tool::Simulators(id.into()),
+                    bytes,
+                )
+            } else {
+                inspect_simulator(
+                    path.clone(),
+                    "simulator-device",
+                    format!("{name} simulator"),
+                    bytes,
+                )
+            }
+        })();
+        match result {
+            Err(error) if profile.is_some() => {
+                warn(&path, error);
+                None
+            }
+            result => Some(result),
+        }
+    };
+    if profile.is_some() {
+        devices.par_bridge().filter_map(measure).collect()
+    } else {
+        devices.filter_map(measure).collect()
     }
-    Ok(found)
 }
 
 /// Locates the backing storage of a local Docker daemon; remote contexts are rejected.

@@ -2,7 +2,7 @@
 
 use crate::{Cancellation, Options, scan_with};
 use notify::{Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
-use rdisk_model::{Item, ScanEvent};
+use rdisk_model::{Identity, Item, ScanEvent};
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
     io,
@@ -113,6 +113,15 @@ impl Observations {
 
     pub fn changed(&self, path: &Path) -> bool {
         crate::contains_overlap(&self.dirty, path)
+    }
+
+    pub fn current_item(&self, path: &Path, identity: Identity) -> Option<&Item> {
+        if !self.covered(path) || self.changed(path) {
+            return None;
+        }
+        self.items
+            .get(path)
+            .filter(|item| item.identity == identity)
     }
 
     pub fn branch(&self, path: &Path) -> Option<&Branch> {
@@ -534,6 +543,93 @@ mod tests {
         assert!(observations.branch(&uncovered).is_none());
         observations.dirty.insert(watched.join("src/nested/file"));
         assert!(observations.branch(&watched).is_none());
+    }
+
+    #[test]
+    fn shallow_replay_retains_checkpoints_and_matches_fresh_scans() {
+        use std::fs;
+
+        let home = tempfile::tempdir().expect("fixture");
+        let root = fs::canonicalize(home.path()).expect("canonical root");
+        let a = root.join("workspace/group/a");
+        let b = root.join("archive/group/b");
+        let new = root.join("archive/group/new");
+        let seed = |project: &Path| {
+            fs::create_dir_all(project.join("target")).expect("output");
+            fs::write(project.join("Cargo.toml"), b"[package]").expect("manifest");
+            fs::write(project.join("target/output"), b"fixture").expect("output file");
+        };
+        seed(&a);
+        seed(&b);
+        fs::write(b.join("rust-toolchain"), b"fixture-toolchain").expect("project pin");
+        let options = Options::new(root.clone(), root.clone());
+        let cancel = Cancellation::default();
+        let mut observations = Observations {
+            covered: BTreeSet::from([root.clone()]),
+            project_reuse: true,
+            ..Default::default()
+        };
+        let refresh = |observations: &mut Observations, paths: Vec<PathBuf>| {
+            observations.dirty = paths.into_iter().collect();
+            let current = scan_with(
+                &options,
+                &cancel,
+                |_| {},
+                Some(observations),
+                Instant::now(),
+            )
+            .expect("incremental scan");
+            assert_eq!(
+                current,
+                crate::scan(&options, &cancel, |_| {}).expect("fresh scan")
+            );
+            current
+        };
+        assert_eq!(refresh(&mut observations, vec![]).len(), 2);
+        fs::write(a.join("target/output"), vec![1; 65536]).expect("grow output");
+        assert_eq!(
+            refresh(&mut observations, vec![a.join("target/output")]).len(),
+            2
+        );
+        assert!(observations.branches[&b].pins.contains("fixture-toolchain"));
+        fs::rename(&b, &new).expect("rename project");
+        refresh(&mut observations, vec![b.clone(), new.clone()]);
+        fs::remove_dir_all(&new).expect("delete project");
+        assert_eq!(refresh(&mut observations, vec![new.clone()]).len(), 1);
+        seed(&new);
+        assert_eq!(refresh(&mut observations, vec![new]).len(), 2);
+    }
+
+    #[test]
+    fn lost_watch_forces_a_fresh_inventory() {
+        use std::fs;
+
+        let home = tempfile::tempdir().expect("fixture");
+        let root = fs::canonicalize(home.path()).expect("canonical root");
+        let options = Options::new(root.clone(), root.clone());
+        let cancel = Cancellation::default();
+        let mut scanner = Scanner::default();
+        assert!(
+            scanner
+                .scan(&options, &cancel, |_| {})
+                .expect("first scan")
+                .is_empty()
+        );
+        fs::create_dir_all(root.join("a/b/repo/target")).expect("output");
+        fs::write(root.join("a/b/repo/Cargo.toml"), b"[package]").expect("manifest");
+        scanner
+            .changes
+            .lock()
+            .expect("changes")
+            .record(Err(notify::Error::generic("watch gap")));
+        let items = scanner
+            .scan(&options, &cancel, |_| {})
+            .expect("reconciliation");
+        assert_eq!(
+            items,
+            crate::scan(&options, &cancel, |_| {}).expect("fresh scan")
+        );
+        assert_eq!(items.len(), 1);
     }
 
     #[test]

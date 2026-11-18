@@ -10,7 +10,7 @@ pub use probe::command_output;
 pub use walk::{identity, measure, project_activity};
 
 use rayon::prelude::*;
-use rdisk_model::{Bytes, Category, CleanAction, Item, ScanEvent, Skipped, Tier};
+use rdisk_model::{Bytes, Category, CleanAction, Item, ScanEvent, Skipped, Tier, Tool};
 use rdisk_rules::{Detector, Rule, Staleness};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -25,7 +25,7 @@ use std::{
 };
 
 /// Revision of the persisted scanner/rule contract. Cache values never authorize cleaning.
-const CACHE_REVISION: u32 = 1;
+const CACHE_REVISION: u32 = 2;
 /// One day in Unix seconds.
 pub const DAY: u64 = 86_400;
 
@@ -195,6 +195,7 @@ fn scan_with(
                 _ => None,
             })
             .collect(),
+        simulator_storage: options.home.join("Library/Developer/CoreSimulator"),
         items: Mutex::new(BTreeMap::new()),
         matched: Mutex::new(BTreeSet::new()),
         pins: Mutex::new(std::collections::BTreeSet::new()),
@@ -303,7 +304,13 @@ fn scan_with(
                 let _span = profile.span(8 + *kind, &options.home);
                 let result = match kind {
                     0 => managed::toolchains(&options, &pins, cancellation),
-                    1 => managed::simulators(&options, cancellation),
+                    1 => Ok(managed::simulator_inventory(
+                        &options,
+                        cancellation,
+                        &profile,
+                        state.previous,
+                        |path, error| state.warn(path, error),
+                    )),
                     _ => managed::docker(&options, cancellation),
                 };
                 match result {
@@ -372,6 +379,13 @@ fn scan_with(
             }
         }
         for item in &items {
+            if matches!(
+                item.action,
+                CleanAction::Inspect
+                    | CleanAction::Tool(Tool::Docker | Tool::Rustup(_) | Tool::Simulators(_))
+            ) {
+                continue;
+            }
             for path in item.path.ancestors() {
                 if let Some(branch) = next.branches.get_mut(path) {
                     branch.items.push(item.clone());
@@ -459,6 +473,7 @@ struct Scan<'a, F> {
     rules: &'a [Rule],
     file_parents: HashSet<PathBuf>,
     file_paths: HashSet<PathBuf>,
+    simulator_storage: PathBuf,
     items: Mutex<BTreeMap<PathBuf, Item>>,
     matched: Mutex<BTreeSet<PathBuf>>,
     pins: Mutex<std::collections::BTreeSet<String>>,
@@ -494,14 +509,7 @@ impl<F: Fn(ScanEvent) + Sync> Scan<'_, F> {
     }
 
     fn previous_item(&self, path: &Path, metadata: &fs::Metadata) -> Option<&Item> {
-        let previous = self.previous?;
-        if !previous.covered(path) || previous.changed(path) {
-            return None;
-        }
-        previous
-            .items
-            .get(path)
-            .filter(|item| item.identity == identity(metadata))
+        self.previous?.current_item(path, identity(metadata))
     }
 
     fn detect(
@@ -710,7 +718,11 @@ impl<F: Fn(ScanEvent) + Sync> Scan<'_, F> {
     }
 
     fn walk(&self, directory: &Path, device: u64) {
-        if self.cancellation.is_cancelled() {
+        if self.cancellation.is_cancelled()
+            || (cfg!(target_os = "macos")
+                && (directory.starts_with(&self.simulator_storage)
+                    || directory.starts_with("/Library/Developer/CoreSimulator")))
+        {
             return;
         }
         if self.matched.lock().is_ok_and(|m| m.contains(directory)) {
@@ -724,22 +736,34 @@ impl<F: Fn(ScanEvent) + Sync> Scan<'_, F> {
         if self.previous.is_some()
             && directory
                 .strip_prefix(base)
-                .is_ok_and(|relative| relative.components().count() == 3)
+                .is_ok_and(|relative| (1..=3).contains(&relative.components().take(4).count()))
         {
             if let Ok(mut branches) = self.branches.lock() {
                 branches.insert(directory.to_owned());
             }
-            if let Some(branch) = self
+            if let Some((previous, branch)) = self
                 .previous
-                .and_then(|previous| previous.branch(directory))
+                .and_then(|previous| Some((previous, previous.branch(directory)?)))
             {
                 self.profile.entries(6, 1);
                 if let Ok(mut pins) = self.pins.lock() {
                     pins.extend(branch.pins.iter().cloned());
                 }
                 // Retain pins on branch replay, including branches without cleanup candidates.
-                if let Ok(mut pins) = self.pin_paths.lock() {
-                    pins.insert(directory.to_owned(), branch.pins.clone());
+                if let (Ok(mut branches), Ok(mut pins)) =
+                    (self.branches.lock(), self.pin_paths.lock())
+                {
+                    // Keep deeper checkpoints available if a later edit invalidates this parent.
+                    for (path, nested) in previous
+                        .branches
+                        .range(directory.to_owned()..)
+                        .take_while(|(path, _)| path.starts_with(directory))
+                    {
+                        branches.insert(path.clone());
+                        if !nested.pins.is_empty() {
+                            pins.insert(path.clone(), nested.pins.clone());
+                        }
+                    }
                 }
                 for cached in &branch.items {
                     let mut item = cached.clone();

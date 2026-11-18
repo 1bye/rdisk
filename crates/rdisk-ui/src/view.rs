@@ -410,7 +410,7 @@ impl DiskView {
             self.state
                 .items
                 .iter()
-                .filter(|i| i.category == category)
+                .filter(|i| i.category == category && i.cleanable())
                 .fold(0u64, |n, i| n.saturating_add(i.bytes.0))
         });
         let scale = cell_scale(&totals, width);
@@ -426,7 +426,11 @@ impl DiskView {
                 .state
                 .items
                 .iter()
-                .filter(|i| i.category == category && self.state.selection.0.contains(&i.id))
+                .filter(|i| {
+                    i.category == category
+                        && i.cleanable()
+                        && self.state.selection.0.contains(&i.id)
+                })
                 .fold(0u64, |n, i| n.saturating_add(i.bytes.0));
             let count = crate::presentation::cell_count(total, cell_bytes);
             let color = theme.category(category);
@@ -477,12 +481,16 @@ impl DiskView {
         let selected = row
             .items
             .iter()
-            .filter(|i| self.state.selection.0.contains(&i.id))
+            .filter(|i| i.cleanable() && self.state.selection.0.contains(&i.id))
             .count();
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
-        let note = age_note(item, now);
+        let note = if item.cleanable() {
+            age_note(item, now)
+        } else {
+            "Read only".to_owned()
+        };
         let icon = self
             .file_icons
             .get(&item.id)
@@ -506,7 +514,7 @@ impl DiskView {
         let theme = *rake::theme::current::<Theme>();
         list_row([
             gpui::div().into_any_element(),
-            self.checkbox(format!("select-{}",item.id),item.category,format!("Select {}: {}",item.name,chip),(row.items.iter().map(|i|i.id.clone()).collect(),selected),true,cx),
+            self.checkbox(format!("select-{}",item.id),item.category,format!("Select {}: {}",item.name,chip),(row.items.iter().filter(|i| i.cleanable()).map(|i|i.id.clone()).collect(),selected),true,cx),
             rake::view! {
                 <div class="flex-row items-center min-w-0 w-full" style={|s|s.gap(px(8.))}>
                     <div class="relative" style={|s|s.w(px(22.)).h(px(22.)).flex_shrink_0()}>
@@ -625,21 +633,30 @@ impl DiskView {
             .iter()
             .filter(|i| i.category == category)
             .collect();
-        let ids: Vec<_> = items.iter().map(|i| i.id.clone()).collect();
+        let ids: Vec<_> = items
+            .iter()
+            .filter(|i| i.cleanable())
+            .map(|i| i.id.clone())
+            .collect();
         let selected = ids
             .iter()
             .filter(|id| self.state.selection.0.contains(*id))
             .count();
         let bytes = Bytes(items.iter().fold(0u64, |n, i| n.saturating_add(i.bytes.0)));
         let expanded = self.expanded.contains(&category);
-        let tier = if items.iter().any(|i| i.tier == Tier::Review) {
+        let tier = if items
+            .iter()
+            .any(|i| i.cleanable() && i.tier == Tier::Review)
+        {
             Tier::Review
         } else if items.iter().any(|i| i.tier == Tier::Rebuild) {
             Tier::Rebuild
         } else {
             Tier::Safe
         };
-        let (risk, risk_color) = if self.state.cleaning == Some(category) {
+        let (risk, risk_color) = if ids.is_empty() {
+            ("", rake::theme::current::<Theme>().muted)
+        } else if self.state.cleaning == Some(category) {
             ("CLEANING", rake::theme::current::<Theme>().accent)
         } else {
             match tier {
@@ -749,7 +766,7 @@ impl Render for DiskView {
                             <p style={|s|s.text_size(px(11.)).text_color(rake::theme::current::<Theme>().muted)}>"Mounted disks appear in the sidebar. Press Escape to close."</p>
                         </section>
                     }
-                    <div id="content" class="flex-1 min-h-0" focus={&self.list_focus} role={gpui::accesskit::Role::List} aria-label="Cleanable items"
+                    <div id="content" class="flex-1 min-h-0" focus={&self.list_focus} role={gpui::accesskit::Role::List} aria-label="Scan results"
                         on:key-down={cx.listener(|this,event:&gpui::KeyDownEvent,window,cx| {
                             if event.keystroke.modifiers.modified() {return;}
                             let page=this.list.viewport_bounds().size.height.max(px(28.));

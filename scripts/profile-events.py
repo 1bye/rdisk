@@ -5,15 +5,21 @@ Run on either host: python3 scripts/profile-events.py /path/to/rdisk-agent
 The only mutations are inside the temporary home this script creates.
 """
 
+import argparse
 import json
 import os
 from pathlib import Path
 import selectors
 import shutil
 import subprocess
-import sys
 import tempfile
 import time
+
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("agent")
+parser.add_argument("--discovery-dirs", type=int, default=0,
+                    help="add unrelated shallow directories, each containing 200 files")
+configuration = parser.parse_args()
 
 
 def seed(project, old):
@@ -33,8 +39,13 @@ with tempfile.TemporaryDirectory(prefix="rdisk-live-fixture-") as directory:
     old = int(time.time()) - 60 * 86400
     for number in range(100):
         seed(home / "a/b" / f"p{number:03}", old)
+    for number in range(configuration.discovery_dirs):
+        branch = home / "discovery" / f"branch{number:03}"
+        branch.mkdir(parents=True)
+        for index in range(200):
+            (branch / str(index)).touch()
     (home / "tmp").mkdir()
-    (home / ".gitignore").write_text("target/\n.local/\ntmp/\n")
+    (home / ".gitignore").write_text("target/\n.local/\ntmp/\ndiscovery/\n")
     environment = {**os.environ, "HOME": str(home), "TMPDIR": str(home / "tmp"),
                    "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_SYSTEM": "/dev/null"}
     commit_environment = {**environment, "GIT_AUTHOR_DATE": f"{old} +0000",
@@ -47,7 +58,7 @@ with tempfile.TemporaryDirectory(prefix="rdisk-live-fixture-") as directory:
                        stderr=subprocess.PIPE)
     diagnostics = tempfile.TemporaryFile()
     agent = subprocess.Popen(
-        [sys.argv[1], "--serve", "--profile", "--home", str(home),
+        [configuration.agent, "--serve", "--profile", "--home", str(home),
          "--state", str(home / ".local/state/rdisk"), "--trash", str(fixture / "trash")],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=diagnostics, bufsize=0,
         env=environment,

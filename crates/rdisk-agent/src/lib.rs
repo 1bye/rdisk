@@ -178,10 +178,13 @@ impl Session {
             }
             Request::Results => emit(Response::Results(self.items.clone())),
             Request::Selection { ids, on } => {
-                if ids.iter().any(|id| !self.items.iter().any(|i| &i.id == id)) {
+                if ids
+                    .iter()
+                    .any(|id| !self.items.iter().any(|i| &i.id == id && i.cleanable()))
+                {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidInput,
-                        "unknown item identifier",
+                        "unknown or read-only item identifier",
                     ));
                 }
                 self.cleaner.invalidate();
