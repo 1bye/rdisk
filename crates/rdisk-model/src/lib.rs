@@ -411,6 +411,13 @@ pub enum Request {
         /// Project inactivity threshold.
         stale_days: u32,
     },
+    /// Scan known cache and project locations and finish with a selectable subset.
+    QuickScan {
+        /// Scan boundary.
+        root: PathBuf,
+        /// Project inactivity threshold.
+        stale_days: u32,
+    },
     /// Refresh the current scan only when native changes or reconciliation require it.
     Refresh,
     /// Retrieve current scan results.
@@ -471,4 +478,15 @@ pub enum Response {
 }
 
 /// Current wire protocol revision. Incompatible peers must refuse operations.
-pub const PROTOCOL_VERSION: u32 = 3;
+pub const PROTOCOL_VERSION: u32 = 4;
+
+/// Scope of an explicitly requested scan.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ScanMode {
+    /// A bounded pass through known cache paths and common developer folders.
+    Quick,
+    /// Full traversal and managed inventory.
+    #[default]
+    Deep,
+}

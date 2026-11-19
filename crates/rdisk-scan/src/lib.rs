@@ -4,6 +4,7 @@ mod index;
 pub mod managed;
 mod probe;
 mod profile;
+mod quick;
 mod walk;
 pub use index::Scanner;
 pub use probe::command_output;
@@ -81,16 +82,29 @@ impl Options {
 
 /// Owned cancellation signal shared with blocking filesystem workers.
 #[derive(Clone, Debug, Default)]
-pub struct Cancellation(Arc<AtomicBool>);
+pub struct Cancellation {
+    signal: Arc<AtomicBool>,
+    deadline: Option<Instant>,
+}
 
 impl Cancellation {
     /// Requests termination at the next directory/file boundary.
     pub fn cancel(&self) {
-        self.0.store(true, Ordering::Release);
+        self.signal.store(true, Ordering::Release);
     }
     /// Returns whether the caller requested cancellation.
     pub fn is_cancelled(&self) -> bool {
-        self.0.load(Ordering::Acquire)
+        self.signal.load(Ordering::Acquire)
+            || self
+                .deadline
+                .is_some_and(|deadline| Instant::now() >= deadline)
+    }
+
+    fn until(&self, deadline: Instant) -> Self {
+        Self {
+            signal: Arc::clone(&self.signal),
+            deadline: Some(self.deadline.map_or(deadline, |outer| outer.min(deadline))),
+        }
     }
 }
 
@@ -116,7 +130,38 @@ pub fn scan(
     cancellation: &Cancellation,
     emit: impl Fn(ScanEvent) + Sync,
 ) -> io::Result<Vec<Item>> {
-    scan_with(options, cancellation, emit, None, Instant::now())
+    scan_with(options, cancellation, emit, None, Instant::now(), None)
+}
+
+/// Finds independently eligible cleanup items in a bounded first pass.
+///
+/// Scans known cache paths and nearby developer projects. An item whose measurement
+/// exceeds the pass or item budget is deferred. Only fully sized items are emitted.
+/// Filesystem calls already in progress may run past a cooperative limit.
+///
+/// # Errors
+/// Returns the same admission and worker setup errors as [`scan`].
+pub fn quick_scan(
+    options: &Options,
+    cancellation: &Cancellation,
+    emit: impl Fn(ScanEvent) + Sync,
+) -> io::Result<Vec<Item>> {
+    let started = Instant::now();
+    let options = Options {
+        cache: None,
+        temporary: None,
+        cargo_target: None,
+        external_tools: false,
+        ..options.clone()
+    };
+    scan_with(
+        &options,
+        cancellation,
+        emit,
+        None,
+        started,
+        Some(started + quick::PASS),
+    )
 }
 
 fn scan_with(
@@ -125,6 +170,7 @@ fn scan_with(
     emit: impl Fn(ScanEvent) + Sync,
     observations: Option<&mut index::Observations>,
     started: Instant,
+    quick_deadline: Option<Instant>,
 ) -> io::Result<Vec<Item>> {
     let profile = profile::Profile::with_started(options.profile, started);
     profile.duration(11, started.elapsed());
@@ -158,6 +204,16 @@ fn scan_with(
             .and_then(|path| fs::canonicalize(path).ok()),
         ..options.clone()
     };
+    let quick_device = quick_deadline
+        .map(|_| {
+            let base = if options.home.starts_with(&options.root) {
+                &options.home
+            } else {
+                &options.root
+            };
+            fs::symlink_metadata(base).map(|metadata| identity(&metadata).device)
+        })
+        .transpose()?;
     let cached = options
         .cache
         .as_ref()
@@ -180,6 +236,7 @@ fn scan_with(
     let state = Scan {
         options: &options,
         cancellation,
+        quick_deadline,
         emit: &emit,
         rules: &rules,
         file_parents: rules
@@ -222,11 +279,32 @@ fn scan_with(
         probes.push(target.clone());
     }
     for rule in &rules {
+        if quick_deadline.is_some() && state.done_discovering() {
+            break;
+        }
+        if quick_deadline.is_some() && !quick::eligible(rule) {
+            continue;
+        }
         match rule.detector {
             Detector::Exact(relative) => probes.push(options.home.join(relative)),
             Detector::Children { parent, .. } => {
-                if let Ok(entries) = fs::read_dir(options.home.join(parent)) {
-                    probes.extend(entries.filter_map(Result::ok).map(|e| e.path()));
+                let directory = options.home.join(parent);
+                if quick_device.is_some_and(|device| {
+                    !safe_ancestry(&options.root, &directory)
+                        || !fs::symlink_metadata(&directory)
+                            .is_ok_and(|m| m.is_dir() && identity(&m).device == device)
+                }) {
+                    continue;
+                }
+                if let Ok(entries) = fs::read_dir(directory) {
+                    let limit = quick_deadline.map_or(usize::MAX, |_| quick::CHILDREN);
+                    probes.extend(
+                        entries
+                            .take(limit)
+                            .take_while(|_| quick_deadline.is_none() || !state.done_discovering())
+                            .filter_map(Result::ok)
+                            .map(|e| e.path()),
+                    );
                 }
             }
             Detector::Project { .. } => {}
@@ -239,7 +317,7 @@ fn scan_with(
     ] {
         // The quick phase only probes roots; transcript discovery remains streaming.
         let path = options.home.join(parent);
-        if path.starts_with(&options.root) && path.exists() {
+        if quick_deadline.is_none() && path.starts_with(&options.root) && path.exists() {
             probes.push(path);
         }
     }
@@ -247,7 +325,7 @@ fn scan_with(
     probes.retain(|path| seen_probes.insert(path.clone()));
     let mut quick = Vec::new();
     for path in probes {
-        if cancellation.is_cancelled() {
+        if state.done_discovering() {
             break;
         }
         if path.to_str().is_none() {
@@ -263,16 +341,21 @@ fn scan_with(
         let Ok(metadata) = fs::symlink_metadata(&path) else {
             continue;
         };
-        if metadata.file_type().is_symlink() {
+        let identity = identity(&metadata);
+        if metadata.file_type().is_symlink()
+            || quick_device.is_some_and(|device| identity.device != device)
+        {
             continue;
         }
-        let Some(item) = state.detect(&path, metadata.is_dir(), identity(&metadata), &[]) else {
+        let Some(item) = state.detect(&path, metadata.is_dir(), identity, &[]) else {
             continue;
         };
         if !state.reserve(&item.item) {
             continue;
         }
-        (state.emit)(ScanEvent::Found(item.item.clone()));
+        if quick_deadline.is_none() {
+            (state.emit)(ScanEvent::Found(item.item.clone()));
+        }
         quick.push(item);
     }
 
@@ -287,21 +370,43 @@ fn scan_with(
         rayon::join(
             || quick.into_par_iter().for_each(|item| state.size(item)),
             || {
-                let roots = if options.search_roots.is_empty() {
-                    vec![options.root.clone()]
+                let roots = if let Some(device) = quick_device {
+                    quick::roots(&options, device)
+                } else if options.search_roots.is_empty() {
+                    vec![(options.root.clone(), None)]
                 } else {
-                    options.search_roots.clone()
+                    options
+                        .search_roots
+                        .iter()
+                        .cloned()
+                        .map(|root| (root, None))
+                        .collect()
                 };
-                roots.par_iter().for_each(|root| {
-                    if root.starts_with(&options.root) && safe_ancestry(&options.root, root) {
-                        #[cfg(target_os = "macos")]
-                        let bulk = walk::bulk::is_apfs(root);
-                        #[cfg(not(target_os = "macos"))]
-                        let bulk = false;
-                        match fs::symlink_metadata(root) {
-                            Ok(m) => state.walk(root, identity(&m).device, bulk),
-                            Err(error) => state.warn(root, error),
+                roots.par_iter().for_each(|(root, depth)| {
+                    if state.done_discovering() || !safe_ancestry(&options.root, root) {
+                        return;
+                    }
+                    if depth.is_some()
+                        && root
+                            .ancestors()
+                            .skip(1)
+                            .take_while(|ancestor| ancestor.starts_with(&options.root))
+                            .any(quick::worktree)
+                    {
+                        return;
+                    }
+                    #[cfg(target_os = "macos")]
+                    let bulk = depth.is_none() && walk::bulk::is_apfs(root);
+                    #[cfg(not(target_os = "macos"))]
+                    let bulk = false;
+                    match fs::symlink_metadata(root) {
+                        Ok(m)
+                            if quick_device.is_none_or(|device| identity(&m).device == device) =>
+                        {
+                            state.walk(root, identity(&m).device, bulk, *depth);
                         }
+                        Ok(_) => {}
+                        Err(error) => state.warn(root, error),
                     }
                 });
             },
@@ -358,7 +463,7 @@ fn scan_with(
         .warning_paths
         .into_inner()
         .map_err(|_| io::Error::other("warning index poisoned"))?;
-    let items: Vec<_> = state
+    let mut items: Vec<_> = state
         .items
         .into_inner()
         .map_err(|_| io::Error::other("scan state poisoned"))?
@@ -368,6 +473,13 @@ fn scan_with(
         profile.finish("cancelled");
         emit(ScanEvent::Cancelled);
         return Ok(items);
+    }
+    if quick_deadline.is_some() {
+        // Exclude items whose identity changed while other quick measurements ran.
+        items.retain(|item| {
+            fs::symlink_metadata(&item.path)
+                .is_ok_and(|metadata| identity(&metadata) == item.identity)
+        });
     }
 
     if let Some(observations) = observations {
@@ -484,6 +596,7 @@ struct Detected {
 struct Scan<'a, F> {
     options: &'a Options,
     cancellation: &'a Cancellation,
+    quick_deadline: Option<Instant>,
     emit: &'a F,
     rules: &'a [Rule],
     file_parents: HashSet<PathBuf>,
@@ -504,6 +617,13 @@ struct Scan<'a, F> {
 }
 
 impl<F: Fn(ScanEvent) + Sync> Scan<'_, F> {
+    fn done_discovering(&self) -> bool {
+        self.cancellation.is_cancelled()
+            || self
+                .quick_deadline
+                .is_some_and(|deadline| Instant::now() >= deadline)
+    }
+
     fn warn(&self, path: &Path, error: impl ToString) {
         if let Ok(mut warnings) = self.warning_paths.lock() {
             warnings.insert(path.to_owned());
@@ -558,6 +678,9 @@ impl<F: Fn(ScanEvent) + Sync> Scan<'_, F> {
             candidate.is_some_and(|candidate|rule.matches(candidate,siblings,is_dir))
                 && !relative.is_some_and(|relative|self.rules.iter().any(|specific|matches!(specific.detector,Detector::Exact(p) if Path::new(p).starts_with(relative) && Path::new(p)!=relative)))
         })).flatten();
+        if self.quick_deadline.is_some() && !rule.is_some_and(quick::eligible) {
+            return None;
+        }
         let transcript = relative.and_then(rdisk_rules::transcript);
         let temporary = self
             .options
@@ -677,7 +800,7 @@ impl<F: Fn(ScanEvent) + Sync> Scan<'_, F> {
         })
     }
 
-    fn update_project_activity(&self, item: &mut Item) {
+    fn update_project_activity(&self, item: &mut Item, cancellation: &Cancellation) {
         let cached = self.previous.and_then(|previous| {
             let parent = item.path.parent()?;
             if !previous.project_reuse || previous.changed(parent) || previous.git_changed {
@@ -691,9 +814,16 @@ impl<F: Fn(ScanEvent) + Sync> Scan<'_, F> {
         if let Some(cached) = cached {
             item.activity = cached.activity;
         } else if let Some(parent) = item.path.parent() {
-            item.activity = self
-                .activity
-                .project(parent, self.cancellation, self.profile)
+            // Candidate deadlines can differ, so one timed-out job cannot supply another's age.
+            let activity;
+            let observations = if self.quick_deadline.is_some() {
+                activity = walk::ActivityCache::default();
+                &activity
+            } else {
+                &self.activity
+            };
+            item.activity = observations
+                .project(parent, cancellation, self.profile)
                 .ok()
                 .flatten();
         }
@@ -704,28 +834,42 @@ impl<F: Fn(ScanEvent) + Sync> Scan<'_, F> {
 
     fn size(&self, detected: Detected) {
         let Detected { mut item, measured } = detected;
-        if self.cancellation.is_cancelled() {
+        if self.done_discovering() {
             return;
         }
+        let budget = self.quick_deadline.map(|deadline| {
+            self.cancellation
+                .until(deadline.min(Instant::now() + quick::ITEM))
+        });
+        let cancellation = budget.as_ref().unwrap_or(self.cancellation);
         if self
             .rules
             .iter()
             .any(|rule| rule.id == item.rule && rule.staleness == Staleness::Project)
         {
-            self.update_project_activity(&mut item);
+            self.update_project_activity(&mut item, cancellation);
+        }
+        if cancellation.is_cancelled() {
+            return;
         }
         match measured
             .map(Ok)
-            .unwrap_or_else(|| walk::measure_profiled(&item.path, self.cancellation, self.profile))
+            .unwrap_or_else(|| walk::measure_profiled(&item.path, cancellation, self.profile))
         {
             Ok(bytes) => item.bytes = bytes,
+            Err(_) if budget.is_some() && cancellation.is_cancelled() => return,
             Err(error) => {
                 self.warn(&item.path, format!("Incomplete size: {error}"));
                 return;
             }
         }
-        if self.cancellation.is_cancelled() {
+        if cancellation.is_cancelled() {
             return;
+        }
+        if budget.is_some() {
+            let mut found = item.clone();
+            found.bytes = Bytes(0);
+            (self.emit)(ScanEvent::Found(found));
         }
         if let Ok(mut items) = self.items.lock() {
             items.insert(item.path.clone(), item.clone());
@@ -733,8 +877,9 @@ impl<F: Fn(ScanEvent) + Sync> Scan<'_, F> {
         (self.emit)(ScanEvent::Sized(item));
     }
 
-    fn walk(&self, directory: &Path, device: u64, bulk: bool) {
-        if self.cancellation.is_cancelled()
+    fn walk(&self, directory: &Path, device: u64, bulk: bool, depth: Option<usize>) {
+        if self.done_discovering()
+            || (depth.is_some() && quick::worktree(directory))
             || (cfg!(target_os = "macos")
                 && (directory.starts_with(&self.simulator_storage)
                     || directory.starts_with("/Library/Developer/CoreSimulator")))
@@ -862,7 +1007,7 @@ impl<F: Fn(ScanEvent) + Sync> Scan<'_, F> {
         let temporary = self.options.temporary.as_deref() == Some(directory);
         let scan_files = temporary || self.file_parents.contains(directory);
         entries.par_iter().for_each(|entry| {
-            if self.cancellation.is_cancelled() {
+            if self.done_discovering() {
                 return;
             }
             let Some(name) = entry.name.to_str() else {
@@ -939,11 +1084,13 @@ impl<F: Fn(ScanEvent) + Sync> Scan<'_, F> {
                 &siblings,
             ) {
                 if self.reserve(&item.item) {
-                    (self.emit)(ScanEvent::Found(item.item.clone()));
+                    if depth.is_none() {
+                        (self.emit)(ScanEvent::Found(item.item.clone()));
+                    }
                     self.size(item);
                 }
-            } else if kind == EntryKind::Directory && entry.name != ".git" {
-                self.walk(&path, device, bulk);
+            } else if kind == EntryKind::Directory && entry.name != ".git" && depth != Some(0) {
+                self.walk(&path, device, bulk, depth.map(|remaining| remaining - 1));
             }
         });
     }
@@ -961,7 +1108,10 @@ impl<F: Fn(ScanEvent) + Sync> Scan<'_, F> {
                 return None;
             }
         };
+        let limit = self.quick_deadline.map_or(usize::MAX, |_| quick::ENTRIES);
         let entries: Vec<_> = entries
+            .take(limit)
+            .take_while(|_| self.quick_deadline.is_none() || !self.done_discovering())
             .filter_map(|entry| match entry {
                 Ok(entry) => Some(DiscoveryEntry {
                     name: entry.file_name(),

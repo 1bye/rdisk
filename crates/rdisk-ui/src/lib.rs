@@ -9,7 +9,7 @@ mod view;
 pub use theme::Theme;
 pub use view::DiskView;
 
-use rdisk_model::{CleanPlan, CleanReport, Item, Machine, Selection, Skipped, Volume};
+use rdisk_model::{CleanPlan, CleanReport, Item, Machine, ScanMode, Selection, Skipped, Volume};
 use std::{collections::BTreeMap, path::PathBuf};
 
 /// Observable application phase. Empty and failed scans retain usable navigation.
@@ -52,6 +52,8 @@ pub struct State {
     pub disk_name: String,
     /// Current operation.
     pub phase: Phase,
+    /// Scope of the current scan and its results.
+    pub scan_mode: ScanMode,
     /// Deduplicated live items.
     pub items: Vec<Item>,
     /// Authoritative selection for this scan.
@@ -101,6 +103,8 @@ pub enum Intent {
         root: PathBuf,
         /// Sidebar label.
         name: String,
+        /// Coverage requested by the user.
+        mode: ScanMode,
     },
     /// Set a known set of item identifiers.
     Select {

@@ -101,7 +101,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 Ok(_) => {
                     let request = serde_json::from_str::<Request>(&line).map_err(|e| e.to_string());
-                    let token = if matches!(request, Ok(Request::Scan { .. } | Request::Refresh)) {
+                    let token = if matches!(
+                        request,
+                        Ok(Request::Scan { .. } | Request::QuickScan { .. } | Request::Refresh)
+                    ) {
                         let token = Cancellation::default();
                         if let Ok(mut current) = reader_current.lock() {
                             *current = token.clone();

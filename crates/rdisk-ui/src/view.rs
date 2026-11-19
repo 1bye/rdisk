@@ -928,6 +928,12 @@ impl Render for DiskView {
             self.sheet_plan = next_plan;
         }
         let busy = self.state.busy();
+        let quick_results = self.state.scan_mode == rdisk_model::ScanMode::Quick
+            && self.state.phase == Phase::Ready;
+        let can_deep_scan = !self.state.root.as_os_str().is_empty()
+            && !busy
+            && (self.state.scan_mode == rdisk_model::ScanMode::Quick
+                || matches!(self.state.phase, Phase::Idle | Phase::Failed));
         let chosen = self.state.selection.bytes(&self.state.items);
         // Native macOS window controls remain in the title row when the sidebar is hidden.
         let titlebar_inset = if cfg!(target_os = "macos") && !self.sidebar {
@@ -951,11 +957,19 @@ impl Render for DiskView {
                     <header class="flex-row items-center px-4" style={move |s|s.gap(px(12.)).h(px(52.)).pl(px(titlebar_inset)).flex_shrink_0()}>
                         if !self.sidebar {<button id="show-sidebar" aria-label="Show sidebar" class="px-2" on:click={cx.listener(|this,_,_,cx|{this.sidebar=true;cx.notify();})}>{self.icon("sidebar",17.)}</button>}
                         <p ellipsis class="flex-1 min-w-0" style={|s|s.text_size(px(15.)).font_weight(FontWeight::MEDIUM)}>{self.state.disk_name.clone()}</p>
+                        if quick_results {
+                            <p id="quick-results" style={|s|s.text_size(px(11.)).text_color(rake::theme::current::<Theme>().muted)}>"Quick results"</p>
+                        }
                         if !matches!(self.state.phase,Phase::Idle|Phase::Scanning) && (self.state.phase!=Phase::Ready || self.state.report.is_some()) {
                         <p ellipsis style={|s|s.max_w(px(190.)).text_size(px(11.)).text_color(rake::theme::current::<Theme>().muted)}>{if let Some(report)=&self.state.report {if report.restored {format!("Restored {} items",report.completed.len())} else {format!("{} freed · {} in Trash",report.freed,report.trashed)}} else if self.state.message.is_empty() {status.to_owned()} else {self.state.message.clone()}}</p>
                         }
                         if self.state.report.as_ref().is_some_and(|r|r.undo_available) {
                             <button id="undo" disabled={busy} style={|s|s.text_size(px(11.5)).p(px(4.))} on:click={cx.listener(|_,_,_,cx|cx.emit(Intent::Undo))}>"Undo"</button>
+                        }
+                        if can_deep_scan {
+                            <button id="deep-scan" disabled={self.state.plan.is_some()}
+                                style={|s|s.h(px(30.)).px(px(10.)).rounded(px(8.)).border_1().border_color(rake::theme::current::<Theme>().control_border).focus_visible(|s|s.border_2().border_color(rake::theme::current::<Theme>().focus))}
+                                on:click={cx.listener(|this,_,_,cx|cx.emit(Intent::Scan {host:this.state.host.clone(),root:this.state.root.clone(),name:this.state.disk_name.clone(),mode:rdisk_model::ScanMode::Deep}))}>"Deep Scan"</button>
                         }
                         if self.state.phase==Phase::Scanning {
                             <button id="cancel-scan" focus={&self.clean_focus} aria-label="Stop scanning"
@@ -964,7 +978,7 @@ impl Render for DiskView {
                         } else if matches!(self.state.phase,Phase::Idle|Phase::Failed) {
                             <button id="scan" focus={&self.clean_focus} aria-label="Scan selected disk" disabled={self.state.root.as_os_str().is_empty()}
                                 style={|s|s.h(px(30.)).px(px(14.)).rounded(px(8.)).bg(rake::theme::current::<Theme>().accent).text_color(rake::theme::current::<Theme>().surface).font_weight(FontWeight::MEDIUM).focus_visible(|s|s.border_2().border_color(rake::theme::current::<Theme>().focus))}
-                                on:click={cx.listener(|this,_,_,cx|cx.emit(Intent::Scan {host:this.state.host.clone(),root:this.state.root.clone(),name:this.state.disk_name.clone()}))}>"Scan"</button>
+                                on:click={cx.listener(|this,_,_,cx|cx.emit(Intent::Scan {host:this.state.host.clone(),root:this.state.root.clone(),name:this.state.disk_name.clone(),mode:rdisk_model::ScanMode::Quick}))}>"Scan"</button>
                         } else {
                         <button id="clean" focus={&self.clean_focus} aria-label="Review clean plan"
                             disabled={busy || self.state.plan.is_some() || self.state.selection.0.is_empty()}

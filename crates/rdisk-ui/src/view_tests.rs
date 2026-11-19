@@ -347,7 +347,11 @@ fn disk_navigation_and_scan_are_separate_actions_in_the_empty_layout() {
     draw(&mut cx, window);
     press_key(&mut cx, window, "enter");
     assert!(
-        matches!(events.borrow().as_slice(), [Intent::OpenDisk { .. }, Intent::Scan { root, .. }] if root == std::path::Path::new("/fixture"))
+        matches!(events.borrow().as_slice(), [Intent::OpenDisk { .. }, Intent::Scan { root, mode: rdisk_model::ScanMode::Quick, .. }] if root == std::path::Path::new("/fixture"))
+    );
+    click(&mut cx, window, gpui::point(px(610.), px(26.)));
+    assert!(
+        matches!(events.borrow().last(), Some(Intent::Scan { root, mode: rdisk_model::ScanMode::Deep, .. }) if root == std::path::Path::new("/fixture"))
     );
 }
 

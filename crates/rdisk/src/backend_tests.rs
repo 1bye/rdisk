@@ -15,6 +15,7 @@ fn disk_discovery_preserves_a_scan_started_during_launch() {
             "local".into(),
             backend.home.clone(),
             "Requested scan".into(),
+            ScanMode::Deep,
         )
         .expect("scan before disk discovery");
     assert_eq!(backend.snapshot().phase, Phase::Ready);
@@ -53,7 +54,12 @@ fn startup_discovers_disks_without_scanning_until_requested() {
         .expect("idle refresh");
     assert!(!cache.exists(), "idle refresh started the first scan");
     backend
-        .scan("local".into(), backend.home.clone(), "Fixture".into())
+        .scan(
+            "local".into(),
+            backend.home.clone(),
+            "Fixture".into(),
+            ScanMode::Deep,
+        )
         .expect("explicit scan");
     assert!(
         backend

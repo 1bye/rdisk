@@ -70,7 +70,12 @@ impl Root {
                         Intent::OpenDisk { host, root, name } => {
                             backend.open_disk(host, root, name)
                         }
-                        Intent::Scan { host, root, name } => backend.scan(host, root, name),
+                        Intent::Scan {
+                            host,
+                            root,
+                            name,
+                            mode,
+                        } => backend.scan(host, root, name, mode),
                         Intent::Select { ids, on } => backend
                             .request(&host, Request::Selection { ids, on })
                             .map(|_| ()),

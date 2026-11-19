@@ -24,7 +24,7 @@ rebuilt with `./scripts/build-agents.sh` before packaging.
 
 ## Cleaning
 
-Choose a disk, press **Scan**, then expand a category and change its selection. **Clean** first shows an exact plan. **Confirm Clean** executes that plan once. Changes to selection or a new scan invalidate it.
+Choose a disk and press **Scan** for quick results, or **Deep Scan** for the full inventory. Expand a category to change its selection. **Clean** first shows an exact plan. **Confirm Clean** executes that plan once. Changes to selection or a new scan invalidate it.
 
 - Safe caches start selected. Project output starts selected only after 30 days without source/commit activity. Build-folder timestamps do not establish staleness.
 - Review items—including transcripts, models, archives, backups, downloads, and editor workspace history—always start unselected.
@@ -36,7 +36,7 @@ Choose a disk, press **Scan**, then expand a category and change its selection. 
 - Hardlinks with references outside a match count as zero reclaimable bytes. Sizes use allocated blocks; APFS clones/compression and Docker estimates can differ from eventual reclaimed capacity.
 - Protected folders produce an inline Full Disk Access message. **Open Settings** opens System Settings; scanning the remaining folders continues.
 
-Startup lists disks without scanning. Open a disk in the sidebar, then press **Scan** to start. The empty summary and category rows remain visible until results arrive. On the system disk, scanning covers the home and user temporary directory; an external disk is scanned within its mount boundary. After a requested scan, live updates keep its results current. Opening a disk or stopping a scan returns to the idle view and pauses live refreshes until **Scan** is pressed again. The scanner first probes known paths, then discovers projects in parallel. Cached snapshots are for display only and never authorize a clean.
+Startup lists disks without scanning. **Scan** checks known recoverable caches and nearby developer projects, with cooperative time and traversal limits. Its results contain only completed measurements and can be used for cleanup immediately. **Deep Scan** includes deferred large items, wider discovery, and managed tools. On the system disk it covers the home and user temporary directory. An external disk is scanned within its mount boundary. Live refresh follows a completed Deep Scan. Opening a disk or stopping a scan returns to idle. Cached snapshots are for display only and never authorize a clean.
 
 ## Read-only CLI
 
@@ -57,7 +57,7 @@ Rake exposes argument/result JSON Schemas for:
 | Command | Arguments | Result |
 | --- | --- | --- |
 | `volumes.list` | `{}` | Mounted volumes |
-| `scan.start` | `{volume: absolute_path}` | Live scan results |
+| `scan.start` | `{volume: absolute_path, mode?: "quick" or "deep"}` | Live scan results, deep by default |
 | `scan.results` | `{}` | Current items |
 | `selection.set` | `{ids: [...], on: boolean}` | Accepted selection |
 | `clean.plan` | `{}` | Exact paths/actions/bytes and a single-use ID |
@@ -80,7 +80,7 @@ Use **Add disk or SSH host** to open the connection dialog, enter an SSH alias o
 
 A matching preinstalled agent is used first. With the approved upload policy, a missing/outdated agent is uploaded atomically to `~/.local/share/rdisk/bin/rdisk-agent`. OS/architecture detection selects the binary; unsupported targets fail with a build instruction. Remote scans and cleans use the same selection, exact-plan review, and confirmation UI. Cancel terminates SSH; reconnect to continue.
 
-Simulator inventory uses protocol 3. Rebuild the bundled agents before packaging a desktop build with this feature.
+Quick Scan uses protocol 4. Rebuild the bundled agents before packaging a desktop build with this feature.
 
 Build upload binaries:
 

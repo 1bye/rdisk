@@ -1,7 +1,7 @@
 //! Application-owned local/SSH sessions and the presentation snapshot shared by commands.
 
 use rdisk_agent::Session;
-use rdisk_model::{Machine, Request, Response, ScanEvent, Selection};
+use rdisk_model::{Machine, Request, Response, ScanEvent, ScanMode, Selection};
 use rdisk_remote::{Agents, Remote, Target};
 use rdisk_scan::Cancellation;
 use rdisk_ui::{Host, Phase, State};
@@ -223,6 +223,7 @@ impl Backend {
             s.report = None;
             s.message = "Connected. Choose a disk in the sidebar.".into();
             s.phase = Phase::Idle;
+            s.scan_mode = ScanMode::Deep;
             s.warnings.clear();
             s.needs_disk_access = false;
             true
@@ -274,22 +275,39 @@ impl Backend {
     }
 
     pub(crate) fn open_disk(&self, host: String, root: PathBuf, name: String) -> io::Result<()> {
-        self.set_disk(host, root, name, Phase::Idle)
+        self.set_disk(host, root, name, Phase::Idle, ScanMode::Deep)
     }
 
-    pub(crate) fn scan(&self, host: String, root: PathBuf, name: String) -> io::Result<()> {
-        self.set_disk(host.clone(), root.clone(), name, Phase::Scanning)?;
-        self.request(
-            &host,
-            Request::Scan {
+    pub(crate) fn scan(
+        &self,
+        host: String,
+        root: PathBuf,
+        name: String,
+        mode: ScanMode,
+    ) -> io::Result<()> {
+        self.set_disk(host.clone(), root.clone(), name, Phase::Scanning, mode)?;
+        let request = match mode {
+            ScanMode::Deep => Request::Scan {
                 root,
                 stale_days: 30,
             },
-        )?;
+            ScanMode::Quick => Request::QuickScan {
+                root,
+                stale_days: 30,
+            },
+        };
+        self.request(&host, request)?;
         Ok(())
     }
 
-    fn set_disk(&self, host: String, root: PathBuf, name: String, phase: Phase) -> io::Result<()> {
+    fn set_disk(
+        &self,
+        host: String,
+        root: PathBuf,
+        name: String,
+        phase: Phase,
+        mode: ScanMode,
+    ) -> io::Result<()> {
         // Serialize selection with refresh admission so old results cannot enter the new view.
         let connections = self
             .connections
@@ -307,6 +325,7 @@ impl Backend {
             s.root = root;
             s.disk_name = name;
             s.phase = phase;
+            s.scan_mode = mode;
             s.items.clear();
             s.selection = Selection::default();
             s.plan = None;
@@ -345,7 +364,9 @@ impl Backend {
                 .lock()
                 .map_err(|_| io::Error::other("presentation state poisoned"))?;
             if matches!(request, Request::Refresh)
-                && (state.phase != Phase::Ready || state.host != host)
+                && (state.phase != Phase::Ready
+                    || state.host != host
+                    || state.scan_mode == ScanMode::Quick)
             {
                 return Ok(Vec::new());
             }
@@ -359,7 +380,10 @@ impl Backend {
             }
         }
         let previous = matches!(request, Request::Refresh).then(|| self.snapshot());
-        if matches!(request, Request::Scan { .. } | Request::Refresh) {
+        if matches!(
+            request,
+            Request::Scan { .. } | Request::QuickScan { .. } | Request::Refresh
+        ) {
             *self
                 .cancellation
                 .lock()

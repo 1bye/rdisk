@@ -71,6 +71,9 @@ pub(crate) fn measure_profiled(
     if let Ok(bytes) = bulk::measure(path, cancellation, profile) {
         return Ok(bytes);
     }
+    if cancellation.is_cancelled() {
+        return Err(io::Error::new(io::ErrorKind::Interrupted, "scan cancelled"));
+    }
     measure_portable(path, cancellation, profile)
 }
 

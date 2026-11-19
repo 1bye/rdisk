@@ -15,6 +15,126 @@ fn call(session: &mut rdisk_agent::Session, request: Request) -> Vec<Response> {
 }
 
 #[test]
+fn quick_scan_issues_a_plan_and_deep_scan_restores_full_coverage() {
+    let tree = tempfile::tempdir().expect("fixture");
+    let home = tree.path().join("home");
+    let cache = home.join(".npm/_cacache");
+    fs::create_dir_all(&cache).expect("cache directory");
+    fs::write(cache.join("data"), [1; 8192]).expect("cache data");
+    for folder in [
+        "Projects/app",
+        "Projects/linked/app",
+        "Library/Containers/hidden/app",
+    ] {
+        let project = home.join(folder);
+        fs::create_dir_all(project.join("target")).expect("target");
+        fs::write(project.join("Cargo.toml"), "[package]").expect("marker");
+        fs::write(project.join("target/output"), [2; 8192]).expect("output");
+    }
+    fs::write(home.join("Projects/linked/.git"), "gitdir: /unread").expect("worktree marker");
+    let mut session = rdisk_agent::Session::new(
+        home.clone(),
+        tree.path().join("state"),
+        tree.path().join("trash"),
+    )
+    .expect("session");
+    let root = fs::canonicalize(home).expect("canonical fixture");
+    let results = |responses: Vec<Response>| {
+        assert!(matches!(responses.last(), Some(Response::Ready)));
+        responses
+            .into_iter()
+            .find_map(|response| match response {
+                Response::Results(items) => Some(items),
+                _ => None,
+            })
+            .expect("scan results")
+    };
+    let quick = results(call(
+        &mut session,
+        Request::QuickScan {
+            root: root.clone(),
+            stale_days: 30,
+        },
+    ));
+    assert_eq!(quick.len(), 2);
+    assert!(
+        quick
+            .iter()
+            .any(|item| item.path == root.join("Projects/app/target"))
+    );
+    assert!(quick.iter().all(|item| item.bytes.0 > 0));
+    assert!(matches!(
+        call(&mut session, Request::Refresh).as_slice(),
+        [Response::Ready]
+    ));
+    let replies = call(&mut session, Request::Plan);
+    let [Response::Plan(plan), Response::Ready] = replies.as_slice() else {
+        panic!("quick scan should support an exact plan");
+    };
+    assert_eq!(plan.items.len(), 1);
+    assert_eq!(plan.items[0].path, root.join(".npm/_cacache"));
+    assert!(plan.bytes.0 > 0);
+
+    let deep = results(call(
+        &mut session,
+        Request::Scan {
+            root,
+            stale_days: 30,
+        },
+    ));
+    assert_eq!(deep.len(), 4);
+    assert!(quick.iter().all(|item| deep.contains(item)));
+    assert!(matches!(
+        call(
+            &mut session,
+            Request::Clean {
+                plan_id: plan.id.clone()
+            }
+        )
+        .as_slice(),
+        [Response::Error(_)]
+    ));
+    assert!(cache.join("data").is_file());
+}
+
+#[test]
+fn quick_plan_excludes_a_cache_changed_after_sizing() {
+    let tree = tempfile::tempdir().expect("fixture");
+    let home = tree.path().join("home");
+    let stable = home.join(".npm/_cacache");
+    let changing = home.join(".cargo/registry");
+    for path in [&stable, &changing] {
+        fs::create_dir_all(path).expect("cache directory");
+        fs::write(path.join("initial"), [1; 8192]).expect("cache data");
+    }
+    let mut session = rdisk_agent::Session::new(
+        home.clone(),
+        tree.path().join("state"),
+        tree.path().join("trash"),
+    )
+    .expect("session");
+    let changing = fs::canonicalize(changing).expect("changing cache path");
+    session.handle(
+        Request::QuickScan { root: home, stale_days: 30 },
+        &Cancellation::default(),
+        |response| {
+            if matches!(response, Response::Scan(rdisk_model::ScanEvent::Sized(item)) if item.path == changing) {
+                fs::write(changing.join("new"), [2; 8192]).expect("change cache during scan");
+            }
+        },
+    );
+    let replies = call(&mut session, Request::Plan);
+    let [Response::Plan(plan), Response::Ready] = replies.as_slice() else {
+        panic!("the stable cache should still be plannable");
+    };
+    assert_eq!(plan.items.len(), 1);
+    assert_eq!(
+        plan.items[0].path,
+        fs::canonicalize(stable).expect("stable cache path")
+    );
+}
+
+#[test]
 fn plan_tokens_are_required_and_selection_changes_invalidate_them() {
     let tree = tempfile::tempdir().expect("fixture");
     let home = tree.path().join("home");

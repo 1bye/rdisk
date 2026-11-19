@@ -98,7 +98,14 @@ impl Session {
                 undo_available: self.undo_available(),
             }),
             Request::Volumes => emit(Response::Volumes(rdisk_volumes::list()?)),
-            Request::Scan { root, stale_days } => {
+            Request::Scan {
+                ref root,
+                stale_days,
+            }
+            | Request::QuickScan {
+                ref root,
+                stale_days,
+            } => {
                 if stale_days == 0 || stale_days > 36_500 {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidInput,
@@ -130,9 +137,13 @@ impl Session {
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap_or_default()
                     .as_secs();
-                let items = self.scanner.scan(&self.options, cancellation, |event| {
-                    emit(Response::Scan(event))
-                })?;
+                let events = |event| emit(Response::Scan(event));
+                let items = if matches!(request, Request::QuickScan { .. }) {
+                    self.scanner.invalidate();
+                    rdisk_scan::quick_scan(&self.options, cancellation, events)
+                } else {
+                    self.scanner.scan(&self.options, cancellation, events)
+                }?;
                 if !cancellation.is_cancelled() {
                     self.selection = Selection::automatic(&items);
                     self.items = items;

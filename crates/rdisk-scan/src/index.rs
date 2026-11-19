@@ -415,6 +415,7 @@ impl Scanner {
             emit,
             self.watcher.as_ref().map(|_| &mut self.observations),
             started,
+            None,
         );
         if cancellation.is_cancelled() || result.is_err() {
             self.invalidate();
@@ -577,6 +578,7 @@ mod tests {
                 |_| {},
                 Some(observations),
                 Instant::now(),
+                None,
             )
             .expect("incremental scan");
             assert_eq!(

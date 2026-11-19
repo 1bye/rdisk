@@ -2,7 +2,7 @@
 
 use crate::backend::Backend;
 use rake::prelude::*;
-use rdisk_model::{CleanPlan, CleanReport, Item, Request, Response, Volume};
+use rdisk_model::{CleanPlan, CleanReport, Item, Request, Response, ScanMode, Volume};
 use std::{path::PathBuf, sync::Arc};
 
 #[rake::data(schema)]
@@ -16,6 +16,8 @@ struct Volumes {}
 #[serde(deny_unknown_fields)]
 struct Scan {
     volume: PathBuf,
+    #[serde(default)]
+    mode: ScanMode,
 }
 
 #[rake::data(schema)]
@@ -99,7 +101,7 @@ pub(crate) fn register() -> Result<Commands, CommandError> {
                     || args.volume.display().to_string(),
                     |volume| volume.name.clone(),
                 );
-            backend.scan(host, args.volume, name)?;
+            backend.scan(host, args.volume, name, args.mode)?;
             Ok::<_, std::io::Error>(backend.snapshot().items)
         })
         .await

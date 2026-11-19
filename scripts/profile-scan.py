@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Profile a headless agent: Hello/Volumes/Scan only; never sends cleaning requests.
+"""Profile a headless scan and optionally its dry-run plan. Never executes a clean.
 
 Usage: profile-scan.py --label STAGE --home HOME --output DIR -- AGENT --serve --profile
 Use --root to override the normal system-volume scope (for generated fixtures).
@@ -14,6 +14,8 @@ parser.add_argument('--output',required=True)
 parser.add_argument('--runs',type=int,default=2)
 parser.add_argument('--root')
 parser.add_argument('--timeout',type=float,default=300)
+parser.add_argument('--mode',choices=('deep','quick'),default='deep')
+parser.add_argument('--plan',action='store_true')
 parser.add_argument('cmd',nargs=argparse.REMAINDER)
 args=parser.parse_args()
 command=args.cmd[1:] if args.cmd[:1]==['--'] else args.cmd
@@ -45,7 +47,7 @@ def operation(value,timeout=30):
 summary={'label':args.label,'home':args.home,'started_utc':time.strftime('%Y-%m-%dT%H:%M:%SZ',time.gmtime()),'runs':[]}
 try:
  start=time.perf_counter();hello=operation({'command':'hello'})
- assert hello[0]['response']=='hello' and hello[0]['data']['protocol'] in (1,2,3)
+ assert hello[0]['response']=='hello' and hello[0]['data']['protocol'] in (1,2,3,4)
  summary['agent']=hello[0]['data'];summary['handshake_s']=time.perf_counter()-start
  volumes=operation({'command':'volumes'})[0]['data']
  home=Path(args.home)
@@ -56,7 +58,7 @@ try:
  for index in range(args.runs):
   start=time.perf_counter();deadline=start+args.timeout
   run={'run':index+1,'first_cached_s':None,'first_found_s':None,'first_sized_s':None,'started_s':None,'finished_s':None,'ready_s':None,'found':0,'sized':0,'warnings':0,'cached_items':0,'timeline':[],'buckets':{},'completed':False,'max_frame_gap_s':0,'max_scan_event_gap_s':0}
-  send({'command':'scan','args':{'root':summary['root'],'stale_days':30}})
+  send({'command':'quick_scan' if args.mode=='quick' else 'scan','args':{'root':summary['root'],'stale_days':30}})
   results=None;finished=None;previous_frame=start;previous_scan=start;last_progress=start
   while True:
    try:response=receive(deadline)
@@ -106,6 +108,15 @@ try:
     break
    if now-last_progress>=10:
     (out/'progress.json').write_text(json.dumps({'elapsed_s':elapsed,**run},indent=2));last_progress=now
+  if run['completed'] and args.plan:
+   try:
+    plan=next(r['data'] for r in operation({'command':'plan'}) if r['response']=='plan')
+   except (RuntimeError,TimeoutError,StopIteration) as plan_failure:
+    run['plan_error']=str(plan_failure) or 'Plan was not returned'
+   else:
+    run['first_plan_s']=time.perf_counter()-start
+    run['plan_items']=len(plan['items'])
+    run['plan_bytes']=plan['bytes']
   summary['runs'].append(run)
   (out/'results.json').write_text(json.dumps(summary,indent=2))
   print(json.dumps({'label':args.label,**{k:v for k,v in run.items() if k not in ['timeline','buckets','category_bytes','category_items']}}),flush=True)
