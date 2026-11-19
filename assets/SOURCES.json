@@ -14,7 +14,7 @@
     "fonts/GeistMedium.ttf": "3a3b36f0d0b981f4857f7f00eeef4a5ee123605575d362ab31ee7c19e3d11f2f",
     "fonts/GeistMono.ttf": "5a0de4b3d54ab272f76a1d8c84b7fb24c67bbec6591d5300e61c7bc10094b6c8",
     "fonts/OFL.txt": "021caa749f89fecd7c2e40a50499de29e84d2bc19251659b47d499c2fbfffc17",
-    "icon.svg": "789c85bb15b0b5055a2d2912847b9387dd9c513861fbf27aa41b74d5ca15c50a",
+    "../crates/rdisk/assets/icon.svg": "789c85bb15b0b5055a2d2912847b9387dd9c513861fbf27aa41b74d5ca15c50a",
     "icons/LICENSE": "4aeaf0b30c6141ae681812b6816c57a450a42d67706e3f55d6723740d0151757",
     "icons/chevron-right.svg": "c557439c8a860c0fb1d6d965d74a084a098edab97a78870e7da121b4aef322ae",
     "icons/cube.svg": "0de3e7dfc8e727b45514578c27fed46b9e10d52202335c022a95b86f3ddcf0fb",

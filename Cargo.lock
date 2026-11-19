@@ -5011,7 +5011,9 @@ checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
 
 [[package]]
 name = "rake-app"
-version = "0.1.0-alpha.3"
+version = "0.1.0-alpha.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2de625ae59cc23524fb01b8f60c941f8c590dcd58bb8eeb6fe8f48142b7836fc"
 dependencies = [
  "anyhow",
  "async-io",
@@ -5029,6 +5031,8 @@ dependencies = [
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
  "objc2-user-notifications",
+ "pathfinder_simd",
+ "rake-blaze-live",
  "rake-client",
  "rake-diagnostics",
  "rake-http",
@@ -5054,8 +5058,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "rake-blaze-live"
+version = "0.1.0-alpha.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ceef942977ba3325851a6feaabd9a42f0500350df4e78b30295add6445f8ede0"
+
+[[package]]
 name = "rake-build"
-version = "0.1.0-alpha.2"
+version = "0.1.0-alpha.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "52a23ce92da6513f1abd1125fd526687d17784c65deb4ae1e8b1834ab46e22eb"
 dependencies = [
  "image",
  "rake-dist-core",
@@ -5067,7 +5079,9 @@ dependencies = [
 
 [[package]]
 name = "rake-client"
-version = "0.1.0-alpha.2"
+version = "0.1.0-alpha.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "05415246c5d7964f0ecf4c08ca99467b14da93ee35494a00e33f86a8b60497e0"
 dependencies = [
  "async-io",
  "futures",
@@ -5083,7 +5097,9 @@ dependencies = [
 
 [[package]]
 name = "rake-diagnostics"
-version = "0.1.0-alpha.2"
+version = "0.1.0-alpha.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a3cc9aa58288e199f7a499deb9082b082a1c735a6d6d5e467bae7f45df558213"
 dependencies = [
  "serde",
  "serde_json",
@@ -5096,7 +5112,9 @@ dependencies = [
 
 [[package]]
 name = "rake-dist-core"
-version = "0.1.0-alpha.2"
+version = "0.1.0-alpha.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fce972aa973f8da3b2a11662ebf65331cf217928bcc73dcb27ab5585fee3a0b7"
 dependencies = [
  "semver",
  "serde",
@@ -5107,7 +5125,9 @@ dependencies = [
 
 [[package]]
 name = "rake-http"
-version = "0.1.0-alpha.2"
+version = "0.1.0-alpha.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "29a9df1921ea585709a7b21a4859023b1791c996482aa41516dd23bcf1a8de66"
 dependencies = [
  "async-compat",
  "async-io",
@@ -5127,7 +5147,9 @@ dependencies = [
 
 [[package]]
 name = "rake-macros"
-version = "0.1.0-alpha.3"
+version = "0.1.0-alpha.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6d2ee7e70ba77aea976f7094185f6ea4af1c8b88f58eadf78e1cea008b593481"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -5138,7 +5160,9 @@ dependencies = [
 
 [[package]]
 name = "rake-protocol"
-version = "0.1.0-alpha.2"
+version = "0.1.0-alpha.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "18bd9f3fd7baeb9ca4476d396bb2046a6a8b72f775fac731f32d1e3739bbc7a4"
 dependencies = [
  "percent-encoding",
  "rake-diagnostics",
@@ -5151,7 +5175,9 @@ dependencies = [
 
 [[package]]
 name = "rake-resources"
-version = "0.1.0-alpha.2"
+version = "0.1.0-alpha.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6db7b82db9e07b93ce88bf349182fb8eb5dfcdfc0629ee976f390da0e08a4730"
 dependencies = [
  "command-group",
  "rake-dist-core",
@@ -5161,7 +5187,9 @@ dependencies = [
 
 [[package]]
 name = "rake-ui"
-version = "0.1.0-alpha.2"
+version = "0.1.0-alpha.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4f5be48d56ea10cd36d4a66564eb4f41e1777b8756aec4f3de4e4a198ccc29e1"
 dependencies = [
  "gpui-base",
  "gpui-fast",
@@ -5172,7 +5200,9 @@ dependencies = [
 
 [[package]]
 name = "rake-updates"
-version = "0.1.0-alpha.2"
+version = "0.1.0-alpha.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8454ac275e38bac1ede8209ca3d035b0eb838c9dfe56b4bc9cb1de5fad277f35"
 dependencies = [
  "cc",
  "event-listener",
@@ -5187,7 +5217,9 @@ dependencies = [
 
 [[package]]
 name = "rake-view-syntax"
-version = "0.1.0-alpha.3"
+version = "0.1.0-alpha.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f1f5003be9726b2a42834d1ae6f605bb3310c0e80f4a4739e8b5d5ef7e684bcc"
 dependencies = [
  "proc-macro2",
  "quote",

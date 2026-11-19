@@ -17,7 +17,7 @@ for rdisk_target in "$@"; do
             ;;
         *) echo "Unsupported agent target: $rdisk_target" >&2; exit 2 ;;
     esac
-    rdisk_destination="assets/agents/$rdisk_target"
+    rdisk_destination="crates/rdisk/assets/agents/$rdisk_target"
     mkdir -p "$rdisk_destination"
     cp "target/$rdisk_target/release/rdisk-agent" "$rdisk_destination/rdisk-agent"
 done

@@ -6,7 +6,7 @@ dist/
 .env
 .env.*
 
-assets/agents/*/rdisk-agent
+crates/rdisk/assets/agents/*/rdisk-agent
 
 .*.rake-lock
 

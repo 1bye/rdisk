@@ -15,8 +15,10 @@ use std::{collections::BTreeMap, path::PathBuf};
 /// Observable application phase. Empty and failed scans retain usable navigation.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Phase {
-    /// Initial volume discovery or a completed, selectable scan.
+    /// A disk is selected and waiting for an explicit scan.
     #[default]
+    Idle,
+    /// A completed, selectable scan.
     Ready,
     /// Incremental results are arriving.
     Scanning,
@@ -82,7 +84,16 @@ impl State {
 pub enum Intent {
     /// Resolve small native icons for currently rendered local item identifiers.
     LoadIcons(Vec<String>),
-    /// Select a disk and start a fresh scan.
+    /// Open a disk without starting a scan.
+    OpenDisk {
+        /// Host identity.
+        host: String,
+        /// Mounted volume or explicit root.
+        root: PathBuf,
+        /// Sidebar label.
+        name: String,
+    },
+    /// Start a fresh scan of the selected disk.
     Scan {
         /// Host identity.
         host: String,

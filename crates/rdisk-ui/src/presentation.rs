@@ -17,6 +17,21 @@ pub(crate) enum ContentRow {
 }
 
 impl ContentRow {
+    pub fn is_ordered_before(&self, next: &Self, state: &crate::State) -> bool {
+        let (Self::Item(a), Self::Item(b)) = (self, next) else {
+            return true;
+        };
+        let bytes = |indices: &[usize]| {
+            indices.iter().fold(0u64, |total, index| {
+                total.saturating_add(state.items[*index].bytes.0)
+            })
+        };
+        bytes(b)
+            .cmp(&bytes(a))
+            .then_with(|| state.items[a[0]].name.cmp(&state.items[b[0]].name))
+            .is_le()
+    }
+
     pub fn key(&self, state: &crate::State) -> String {
         match self {
             Self::Item(indices) => format!("item-{}", state.items[indices[0]].id),
@@ -29,6 +44,24 @@ impl ContentRow {
             other => format!("{other:?}"),
         }
     }
+}
+
+pub(crate) fn same_row_membership(previous: &crate::State, next: &crate::State) -> bool {
+    previous.needs_disk_access == next.needs_disk_access
+        && (previous.items.is_empty() && previous.phase != crate::Phase::Idle)
+            == (next.items.is_empty() && next.phase != crate::Phase::Idle)
+        && (previous.undo_available && previous.report.is_none())
+            == (next.undo_available && next.report.is_none())
+        && previous
+            .report
+            .iter()
+            .flat_map(|r| &r.skipped)
+            .map(|s| &s.path)
+            .eq(next.report.iter().flat_map(|r| &r.skipped).map(|s| &s.path))
+        && previous.items.len() == next.items.len()
+        && previous.items.iter().zip(&next.items).all(|(a, b)| {
+            a.id == b.id && a.rule == b.rule && a.path == b.path && a.category == b.category
+        })
 }
 
 /// Rebuilt on snapshots/expansion, never while the list is merely scrolling.
@@ -55,7 +88,7 @@ pub(crate) fn content_rows(
             .iter()
             .filter(|item| item.category == category)
             .collect();
-        if items.is_empty() {
+        if items.is_empty() && !state.items.is_empty() {
             continue;
         }
         rows.push(ContentRow::Category(category));
@@ -71,7 +104,7 @@ pub(crate) fn content_rows(
             }));
         }
     }
-    if state.items.is_empty() {
+    if state.items.is_empty() && state.phase != crate::Phase::Idle {
         rows.push(ContentRow::Empty);
     }
     if let Some(report) = &state.report {

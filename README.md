@@ -7,11 +7,24 @@ cargo run --release
 ./scripts/check.sh
 ```
 
-The Rake checkout must be adjacent at `../rake`. All workspace crates require Rust 1.98 to match Rake; `rust-toolchain.toml` selects the matching compiler. macOS 13+ is the desktop target. The agent builds for macOS and statically linked Linux musl.
+Rake SDK alpha.5 and its build helper are pinned to published crates; an adjacent Rake checkout is not needed. All workspace crates require Rust 1.98 to match Rake; `rust-toolchain.toml` selects the matching compiler. macOS 13+ is the desktop target. The agent builds for macOS and statically linked Linux musl.
+
+## Live development
+
+Install Rust Rake CLI alpha.6 (Blaze rake.3) or newer, then run:
+
+```sh
+RUSTUP_TOOLCHAIN=1.98.0 ~/.cargo/bin/rake dev --package rdisk --bin rdisk --live --preview
+```
+
+Use the Rust CLI's explicit path because macOS also ships Ruby's `rake`.
+Blaze keeps its default sandbox on. No `devtools` feature workaround or sandbox
+exception is needed. The bundle icon is tracked in the app crate; agents can be
+rebuilt with `./scripts/build-agents.sh` before packaging.
 
 ## Cleaning
 
-Choose a disk, expand a category, and change its selection. **Clean** first shows an exact plan. **Confirm Clean** executes that plan once. Changes to selection or a new scan invalidate it.
+Choose a disk, press **Scan**, then expand a category and change its selection. **Clean** first shows an exact plan. **Confirm Clean** executes that plan once. Changes to selection or a new scan invalidate it.
 
 - Safe caches start selected. Project output starts selected only after 30 days without source/commit activity. Build-folder timestamps do not establish staleness.
 - Review items—including transcripts, models, archives, backups, downloads, and editor workspace history—always start unselected.
@@ -21,9 +34,9 @@ Choose a disk, expand a category, and change its selection. **Clean** first show
 - Local Docker storage appears under Developer with engine-reported usage and active counts for images, containers, local volumes, and build cache. The breakdown is read-only and independent of the cleanup estimate.
 - Open paths are skipped. An unavailable in-use check fails closed. The open-file inventory is a snapshot; another process can open a file afterward. Symlinks are not followed, mounted subtrees are rejected during sizing, and names outside rules cannot be supplied to `clean.run`.
 - Hardlinks with references outside a match count as zero reclaimable bytes. Sizes use allocated blocks; APFS clones/compression and Docker estimates can differ from eventual reclaimed capacity.
-- Protected folders produce an inline Full Disk Access message. **Allow** opens System Settings; scanning the remaining folders continues.
+- Protected folders produce an inline Full Disk Access message. **Open Settings** opens System Settings; scanning the remaining folders continues.
 
-Default startup scans the home and user temporary directory on the selected system disk. An external disk is scanned within its mount boundary. The scanner first probes known paths, then discovers projects in parallel. Cached snapshots are for display only and never authorize a clean.
+Startup lists disks without scanning. Open a disk in the sidebar, then press **Scan** to start. The empty summary and category rows remain visible until results arrive. On the system disk, scanning covers the home and user temporary directory; an external disk is scanned within its mount boundary. After a requested scan, live updates keep its results current. Opening a disk or stopping a scan returns to the idle view and pauses live refreshes until **Scan** is pressed again. The scanner first probes known paths, then discovers projects in parallel. Cached snapshots are for display only and never authorize a clean.
 
 ## Read-only CLI
 
@@ -63,7 +76,7 @@ Protocol types live in `rdisk-model`. For an isolated session, pass `--home`, `-
 
 ## SSH hosts and uploads
 
-Use **Add disk or SSH host**, enter an SSH alias or `user@host`, then connect. System `ssh` honors your config, agent, and ControlMaster. Batch mode requires the host key and authentication to work already.
+Use **Add disk or SSH host** to open the connection dialog, enter an SSH alias or `user@host`, then press **Connect**. Cancel, Escape, or clicking outside closes the dialog. System `ssh` honors your config, agent, and ControlMaster. Batch mode requires the host key and authentication to work already.
 
 A matching preinstalled agent is used first. With the approved upload policy, a missing/outdated agent is uploaded atomically to `~/.local/share/rdisk/bin/rdisk-agent`. OS/architecture detection selects the binary; unsupported targets fail with a build instruction. Remote scans and cleans use the same selection, exact-plan review, and confirmation UI. Cancel terminates SSH; reconnect to continue.
 
@@ -76,7 +89,7 @@ Build upload binaries:
 ./scripts/build-agents.sh aarch64-unknown-linux-musl x86_64-unknown-linux-musl
 ```
 
-Install the matching Rust target standard libraries first (`rustup target add TARGET`). Linux builds use Rust's bundled LLD and musl, with no external C toolchain. Binaries are staged under `assets/agents/` and bundled as resources. Generated binaries are ignored by Git.
+Install the matching Rust target standard libraries first (`rustup target add TARGET`). Linux builds use Rust's bundled LLD and musl, with no external C toolchain. Binaries are staged under `crates/rdisk/assets/agents/` and bundled as resources. Generated binaries are ignored by Git.
 
 ## Packaging
 
@@ -85,7 +98,7 @@ Install the matching Rust target standard libraries first (`rustup target add TA
 open dist/0/rdisk.app
 ```
 
-This runs Rake's bundle tooling, includes the app icon and staged agents, and writes to `dist/`. Source assets live in root `assets/`; `build.rs` prepares ignored crate-local `.bundle-assets/` because Rake confines package resources to the app crate. The local bundle uses ad-hoc signing. Developer ID signing and notarization require your own release credentials and are not part of a local build.
+This runs Rake's bundle tooling, includes the app icon and staged agents, and writes to `dist/`. The bundle icon and agent resources live in `crates/rdisk/assets/`; the agent build script writes binaries directly there. `build.rs` only validates metadata and writes generated outputs under `OUT_DIR`, so Blaze can keep its source tree read-only. Shared UI fonts and icons remain in root `assets/`. The local bundle uses ad-hoc signing. Developer ID signing and notarization require your own release credentials and are not part of a local build.
 
 Use the optimized bundle or `cargo run --release` for normal use. `cargo run` and
 `./scripts/bundle.sh --debug` retain debug information and unoptimized UI layout

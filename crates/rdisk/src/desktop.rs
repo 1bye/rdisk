@@ -43,7 +43,7 @@ impl Root {
             return;
         }
         if matches!(intent, Intent::DismissPlan) {
-            self.backend.update(|s| s.plan = None);
+            self.backend.update(|s| s.plan.take().is_some());
             return;
         }
         if self.backend.snapshot().busy()
@@ -56,8 +56,10 @@ impl Root {
         let executor = cx.background_executor().clone();
         if matches!(intent, Intent::Clean(_) | Intent::Undo) {
             backend.update(|s| {
+                let changed = s.phase != Phase::Cleaning || s.plan.is_some();
                 s.phase = Phase::Cleaning;
                 s.plan = None;
+                changed
             });
         }
         self.work = Some(self.runtime.action(cx, async move {
@@ -65,6 +67,9 @@ impl Root {
                 .spawn(async move {
                     let host = backend.snapshot().host;
                     let result = match intent {
+                        Intent::OpenDisk { host, root, name } => {
+                            backend.open_disk(host, root, name)
+                        }
                         Intent::Scan { host, root, name } => backend.scan(host, root, name),
                         Intent::Select { ids, on } => backend
                             .request(&host, Request::Selection { ids, on })
@@ -80,8 +85,11 @@ impl Root {
                     };
                     if let Err(error) = &result {
                         backend.update(|s| {
+                            let changed =
+                                s.phase != Phase::Failed || s.message != error.to_string();
                             s.phase = Phase::Failed;
                             s.message = error.to_string();
+                            changed
                         });
                     }
                     result
@@ -171,10 +179,18 @@ fn app() -> Result<App, Box<dyn std::error::Error>> {
                     });
                     let weak = view.downgrade();
                     let updates = Arc::clone(&backend);
+                    let update_executor = cx.background_executor().clone();
                     let mut context = cx.to_async();
                     // This view-owned subscription must not count as finite work that quit waits for.
                     let listener = cx.spawn(async move |_, _| {
                         use futures::{FutureExt, select_biased};
+                        let next_update = || {
+                            events.next(|| {
+                                update_executor.timer(std::time::Duration::from_millis(100))
+                            })
+                        };
+                        // Keep an in-flight batch across lifecycle notifications.
+                        let mut next = next_update().boxed_local().fuse();
                         loop {
                             select_biased! {
                                 change=lifecycle.next().fuse()=>{
@@ -184,8 +200,9 @@ fn app() -> Result<App, Box<dyn std::error::Error>> {
                                     }
                                     continue;
                                 },
-                                event=events.recv().fuse()=>if event.is_err() {break;},
+                                event=next=>if event.is_err() {break;},
                             }
+                            next = next_update().boxed_local().fuse();
                             let snapshot = updates.snapshot();
                             if weak
                                 .update(&mut context, |view, cx| {
@@ -219,18 +236,7 @@ fn app() -> Result<App, Box<dyn std::error::Error>> {
                         }
                     });
                     let work = runtime.action(cx, async move {
-                        executor
-                            .spawn(async move {
-                                let result = initial.initialize();
-                                if let Err(error) = &result {
-                                    initial.update(|s| {
-                                        s.phase = Phase::Failed;
-                                        s.message = error.to_string();
-                                    });
-                                }
-                                result
-                            })
-                            .await
+                        executor.spawn(async move { initial.initialize() }).await
                     });
                     Root {
                         view,

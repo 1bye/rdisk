@@ -9,6 +9,9 @@ publish = false
 [lints]
 workspace = true
 
+[features]
+live = ["rake/live"]
+
 [dependencies]
 rdisk-agent = { path = "../rdisk-agent" }
 rdisk-model = { path = "../rdisk-model" }
@@ -29,13 +32,13 @@ async-channel = "2"
 tempfile = "3"
 
 [build-dependencies]
-rake-build = { path = "../../../rake/crates/rake-build" }
+rake-build = "=0.1.0-alpha.4"
 
 [package.metadata.rake.bundle]
 schema_version = 1
 name = "rdisk"
 identifier = "dev.rake.rdisk"
-icon = ".bundle-assets/icon.svg"
+icon = "assets/icon.svg"
 minimum_system_version = "13.0"
 
 [target.'cfg(target_os = "macos")'.dependencies]
@@ -43,7 +46,7 @@ objc2-app-kit = { version = "0.3", default-features = false, features = ["std", 
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSData", "NSDictionary", "NSGeometry"] }
 
 [[package.metadata.rake.bundle.resources]]
-from = ".bundle-assets/agents"
+from = "assets/agents"
 to = "agents"
 
 [package.metadata.rake.bundle.macos.privacy]

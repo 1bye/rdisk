@@ -30,6 +30,14 @@ pub struct Theme {
     pub accent: Rgba,
     /// Keyboard focus outline.
     pub focus: Rgba,
+    /// Stop-scanning action.
+    pub danger: Rgba,
+    /// Protected-folder notice surface.
+    pub notice_surface: Rgba,
+    /// Protected-folder Settings button outline.
+    pub notice_border: Rgba,
+    /// Protected-folder notice text and icon.
+    pub notice_ink: Rgba,
     /// Inset folder chips and empty usage tracks.
     pub chip: Rgba,
     /// Secondary text in capacity labels, legends and item sizes.
@@ -104,6 +112,10 @@ impl Default for Theme {
             control_border: gpui::rgb(0xC4C6CD),
             accent: gpui::rgb(0x6D4ED8),
             focus: gpui::rgb(0xBCA9FF),
+            danger: gpui::rgb(0xDC2626),
+            notice_surface: gpui::rgb(0xFFF8E7),
+            notice_border: gpui::rgb(0xE8C888),
+            notice_ink: gpui::rgb(0x7A4B0C),
             chip: gpui::rgb(0xF2F2F5),
             secondary: gpui::rgb(0x4A4D57),
             track: gpui::rgb(0xE6E6EA),
