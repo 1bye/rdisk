@@ -272,6 +272,7 @@ fn scan_with(
         branches: Mutex::new(HashSet::new()),
         pin_paths: Mutex::new(BTreeMap::new()),
         warning_paths: Mutex::new(HashSet::new()),
+        sizing_split: Mutex::new(()),
         profile: &profile,
     };
     let mut probes = Vec::new();
@@ -613,6 +614,7 @@ struct Scan<'a, F> {
     branches: Mutex<HashSet<PathBuf>>,
     pin_paths: Mutex<BTreeMap<PathBuf, BTreeSet<String>>>,
     warning_paths: Mutex<HashSet<PathBuf>>,
+    sizing_split: Mutex<()>,
     profile: &'a profile::Profile,
 }
 
@@ -852,10 +854,10 @@ impl<F: Fn(ScanEvent) + Sync> Scan<'_, F> {
         if cancellation.is_cancelled() {
             return;
         }
-        match measured
-            .map(Ok)
-            .unwrap_or_else(|| walk::measure_profiled(&item.path, cancellation, self.profile))
-        {
+        match measured.map(Ok).unwrap_or_else(|| {
+            let split = budget.is_none().then_some(&self.sizing_split);
+            walk::measure_profiled(&item.path, cancellation, self.profile, split)
+        }) {
             Ok(bytes) => item.bytes = bytes,
             Err(_) if budget.is_some() && cancellation.is_cancelled() => return,
             Err(error) => {
@@ -1206,7 +1208,7 @@ pub fn revalidate_age(options: &Options, item: &Item) -> io::Result<()> {
     if eligible {
         Ok(())
     } else {
-        Err(io::Error::other("path is no longer stale; scan again"))
+        Err(io::Error::other("Path is no longer stale. Scan again."))
     }
 }
 

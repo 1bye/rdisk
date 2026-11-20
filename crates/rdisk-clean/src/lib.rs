@@ -135,7 +135,9 @@ impl Cleaner {
                     "path contains rdisk recovery state or Trash",
                 ));
             }
-            validate(options, item)?;
+            validate(options, item).map_err(|error| {
+                io::Error::new(error.kind(), format!("{error}\n{}", item.path.display()))
+            })?;
             if paths
                 .iter()
                 .any(|p: &PathBuf| p.starts_with(&item.path) || item.path.starts_with(p))
@@ -258,7 +260,7 @@ fn validate(options: &Options, item: &Item) -> io::Result<()> {
     }
     let m = fs::symlink_metadata(&item.path)?;
     if rdisk_scan::identity(&m) != item.identity {
-        return Err(io::Error::other("path changed since scanning; scan again"));
+        return Err(io::Error::other("Path changed since scanning. Scan again."));
     }
     let relative = item.path.strip_prefix(&options.home).ok();
     let siblings = item

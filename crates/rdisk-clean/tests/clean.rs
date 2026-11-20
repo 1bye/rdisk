@@ -65,7 +65,12 @@ fn nested_source_edits_block_stale_selection_at_plan_and_execution() {
         rdisk_scan::identity(&fs::metadata(&items[0].path).expect("metadata")),
         items[0].identity
     );
-    assert!(cleaner.plan(&options, &items, &selection).is_err());
+    let error = cleaner
+        .plan(&options, &items, &selection)
+        .expect_err("project became active")
+        .to_string();
+    assert!(error.contains("Path is no longer stale. Scan again."));
+    assert!(error.contains(items[0].path.to_str().expect("fixture path")));
     stamp(&source, 1000);
     let plan = cleaner
         .plan(&options, &items, &selection)
@@ -76,6 +81,37 @@ fn nested_source_edits_block_stale_selection_at_plan_and_execution() {
         .expect("report");
     assert_eq!(report.skipped.len(), 1);
     assert!(project.join("target/binary").exists());
+}
+
+#[test]
+fn a_changed_path_is_reported_and_requires_a_new_plan() {
+    let (_tree, options, items, mut cleaner) = fixture();
+    let selection = Selection::automatic(&items);
+    let old = cleaner
+        .plan(&options, &items, &selection)
+        .expect("initial plan");
+    let path = &items[0].path;
+    fs::write(path.join("new"), [1; 8192]).expect("changed cache");
+    let error = cleaner
+        .plan(&options, &items, &selection)
+        .expect_err("changed path");
+    assert!(
+        error
+            .to_string()
+            .contains(path.to_str().expect("fixture path"))
+    );
+    assert!(error.to_string().contains("Scan again"));
+    assert!(
+        cleaner
+            .run(&old.id, &options, &InUse::Paths(vec![]), |_| {})
+            .is_err()
+    );
+    let refreshed = rdisk_scan::scan(&options, &Cancellation::default(), |_| {}).expect("rescan");
+    let plan = cleaner
+        .plan(&options, &refreshed, &Selection::automatic(&refreshed))
+        .expect("new plan");
+    assert_ne!(plan.id, old.id);
+    assert_eq!(&plan.items[0].path, path);
 }
 
 #[test]

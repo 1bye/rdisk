@@ -960,7 +960,7 @@ impl Render for DiskView {
                         if quick_results {
                             <p id="quick-results" style={|s|s.text_size(px(11.)).text_color(rake::theme::current::<Theme>().muted)}>"Quick results"</p>
                         }
-                        if !matches!(self.state.phase,Phase::Idle|Phase::Scanning) && (self.state.phase!=Phase::Ready || self.state.report.is_some()) {
+                        if !matches!(self.state.phase,Phase::Idle|Phase::Scanning|Phase::Failed) && (self.state.phase!=Phase::Ready || self.state.report.is_some()) {
                         <p ellipsis style={|s|s.max_w(px(190.)).text_size(px(11.)).text_color(rake::theme::current::<Theme>().muted)}>{if let Some(report)=&self.state.report {if report.restored {format!("Restored {} items",report.completed.len())} else {format!("{} freed · {} in Trash",report.freed,report.trashed)}} else if self.state.message.is_empty() {status.to_owned()} else {self.state.message.clone()}}</p>
                         }
                         if self.state.report.as_ref().is_some_and(|r|r.undo_available) {
@@ -988,6 +988,12 @@ impl Render for DiskView {
                         </button>
                         }
                     </header>
+                    if self.state.phase==Phase::Failed && !self.state.items.is_empty() {
+                        <p id="request-error" wrap role={gpui::accesskit::Role::Status}
+                            class="mx-4 mb-2 rounded-lg"
+                            tooltip={tooltip(self.state.message.clone())}
+                            style={|s|s.max_h(px(84.)).overflow_hidden().p(px(10.)).bg(rake::theme::current::<Theme>().notice_surface).text_size(px(12.)).text_color(rake::theme::current::<Theme>().notice_ink)}>{self.state.message.clone()}</p>
+                    }
                     {self.cell_bar((f32::from(window.viewport_size().width)-if self.sidebar {216.} else {0.}-32.).max(1.))}
                     <div id="content" class="flex-1 min-h-0" focus={&self.list_focus} role={gpui::accesskit::Role::List} aria-label="Scan results"
                         on:key-down={cx.listener(|this,event:&gpui::KeyDownEvent,window,cx| {

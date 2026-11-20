@@ -66,11 +66,14 @@ pub(crate) fn measure_profiled(
     path: &Path,
     cancellation: &Cancellation,
     profile: &crate::profile::Profile,
+    split: Option<&Mutex<()>>,
 ) -> io::Result<Bytes> {
     #[cfg(target_os = "macos")]
-    if let Ok(bytes) = bulk::measure(path, cancellation, profile) {
+    if let Ok(bytes) = bulk::measure(path, cancellation, profile, split) {
         return Ok(bytes);
     }
+    #[cfg(not(target_os = "macos"))]
+    let _ = split;
     if cancellation.is_cancelled() {
         return Err(io::Error::new(io::ErrorKind::Interrupted, "scan cancelled"));
     }

@@ -2,8 +2,9 @@
 
 use super::{Allocation, Bytes, Cancellation, DiscoveryEntry, EntryKind, Identity};
 use crate::profile::Profile;
+use rayon::prelude::*;
 use std::{
-    ffi::{CStr, OsStr},
+    ffi::{CStr, CString, OsStr},
     fs::{File, OpenOptions},
     io,
     os::{
@@ -14,6 +15,7 @@ use std::{
         },
     },
     path::Path,
+    sync::Mutex,
 };
 
 const COMMON: u32 = libc::ATTR_CMN_RETURNED_ATTRS
@@ -30,6 +32,15 @@ const SYMLINK: u32 = 5;
 const SF_FIRMLINK: u32 = 0x0080_0000;
 const ATTR_CMN_ERROR: u32 = 0x2000_0000; // sys/attr.h
 const DISCOVERY: u32 = COMMON | ATTR_CMN_ERROR | libc::ATTR_CMN_CHGTIME | libc::ATTR_CMN_FLAGS;
+const SPLIT_DEPTH: usize = 2;
+const MIN_PARALLEL_CHILDREN: usize = 16;
+const DIRECTORY_BATCH: usize = 128;
+
+#[derive(Clone, Copy)]
+struct Split<'a> {
+    gate: &'a Mutex<()>,
+    depth: usize,
+}
 
 fn open_directory(path: &Path) -> io::Result<File> {
     OpenOptions::new()
@@ -55,7 +66,12 @@ fn apfs(dir: &File) -> io::Result<bool> {
         .starts_with(&b"apfs\0".map(|byte| byte as libc::c_char)))
 }
 
-pub(super) fn measure(path: &Path, cancel: &Cancellation, profile: &Profile) -> io::Result<Bytes> {
+pub(super) fn measure(
+    path: &Path,
+    cancel: &Cancellation,
+    profile: &Profile,
+    gate: Option<&Mutex<()>>,
+) -> io::Result<Bytes> {
     let _span = profile.span(6, path);
     let dir = open_directory(path)?;
     if !apfs(&dir)? {
@@ -66,7 +82,13 @@ pub(super) fn measure(path: &Path, cancel: &Cancellation, profile: &Profile) -> 
     }
     let mut allocation = Allocation::new(dir.metadata()?.dev());
     let mut entries = 1;
-    visit(&dir, cancel, &mut allocation, &mut entries)?;
+    let split = gate
+        .filter(|_| rayon::current_thread_index().is_some() && rayon::current_num_threads() > 1)
+        .map(|gate| Split {
+            gate,
+            depth: SPLIT_DEPTH,
+        });
+    visit(&dir, cancel, &mut allocation, &mut entries, split)?;
     profile.entries(1, entries);
     profile.entries(9, entries);
     profile.entries(5, allocation.files.len() as u64);
@@ -221,7 +243,9 @@ fn visit(
     cancel: &Cancellation,
     allocation: &mut Allocation,
     entries: &mut u64,
+    split: Option<Split<'_>>,
 ) -> io::Result<()> {
+    let mut children = Vec::new();
     records(dir, cancel, COMMON, 0, FILE, |record| {
         // Length, five returned attribute bitmaps, then fields in Darwin packing order.
         if integer(record, 4)? != COMMON || integer(record, 12)? != 0 {
@@ -248,30 +272,100 @@ fn visit(
             }
             DIRECTORY => {
                 let name = entry_name(record)?;
-                // SAFETY: the parent fd and NUL-terminated single component are valid.
-                let fd = unsafe {
-                    libc::openat(
-                        dir.as_raw_fd(),
-                        name.as_ptr(),
-                        libc::O_RDONLY | DIRECTORY_FLAGS,
-                    )
-                };
-                if fd < 0 {
-                    return Err(io::Error::last_os_error());
+                if let Some(split) = split {
+                    children.push((name.to_owned(), inode));
+                    if children.len() == DIRECTORY_BATCH {
+                        visit_children(dir, &children, cancel, allocation, entries, split)?;
+                        children.clear();
+                    }
+                } else {
+                    let child = open_child(dir, name, inode, allocation.device)?;
+                    visit(&child, cancel, allocation, entries, None)?;
                 }
-                // SAFETY: openat returned a new, exclusively owned fd.
-                let child = unsafe { File::from_raw_fd(fd) };
-                let metadata = child.metadata()?;
-                if metadata.dev() != allocation.device || metadata.ino() != inode {
-                    return Err(invalid());
-                }
-                visit(&child, cancel, allocation, entries)?;
             }
             SYMLINK => {}
             _ => return Err(invalid()),
         }
         Ok(())
-    })
+    })?;
+    if let Some(split) = split {
+        visit_children(dir, &children, cancel, allocation, entries, split)?;
+    }
+    Ok(())
+}
+
+fn open_child(dir: &File, name: &CStr, inode: u64, device: u64) -> io::Result<File> {
+    // SAFETY: the parent fd and NUL-terminated single component are valid.
+    let fd = unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            name.as_ptr(),
+            libc::O_RDONLY | DIRECTORY_FLAGS,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: openat returned a new, exclusively owned fd.
+    let child = unsafe { File::from_raw_fd(fd) };
+    let metadata = child.metadata()?;
+    if metadata.dev() != device || metadata.ino() != inode {
+        return Err(invalid());
+    }
+    Ok(child)
+}
+
+fn visit_children(
+    dir: &File,
+    children: &[(CString, u64)],
+    cancel: &Cancellation,
+    allocation: &mut Allocation,
+    entries: &mut u64,
+    split: Split<'_>,
+) -> io::Result<()> {
+    let wide = children.len() >= MIN_PARALLEL_CHILDREN;
+    // Keep concurrent candidates from occupying the shared pool with nested batches.
+    let permit = if wide {
+        split.gate.try_lock().ok()
+    } else {
+        None
+    };
+    let Some(_permit) = permit else {
+        let deeper = (!wide && split.depth > 1).then_some(Split {
+            depth: split.depth - 1,
+            ..split
+        });
+        for (name, inode) in children {
+            let child = open_child(dir, name, *inode, allocation.device)?;
+            visit(&child, cancel, allocation, entries, deeper)?;
+        }
+        return Ok(());
+    };
+    let device = allocation.device;
+    let partials = children
+        .par_chunks(4)
+        .map(|chunk| {
+            let mut partial = Allocation::new(device);
+            let mut count = 0;
+            for (name, inode) in chunk {
+                let child = open_child(dir, name, *inode, device)?;
+                visit(&child, cancel, &mut partial, &mut count, None)?;
+            }
+            Ok((partial, count))
+        })
+        .collect::<io::Result<Vec<_>>>()?;
+    // Count a hardlinked inode only after all of its in-tree links have been merged.
+    for (partial, count) in partials {
+        *entries += count;
+        allocation.single_bytes = allocation.single_bytes.saturating_add(partial.single_bytes);
+        for (key, (bytes, links, count)) in partial.files {
+            let entry = allocation.files.entry(key).or_insert((bytes, links, 0));
+            entry.0 = entry.0.min(bytes);
+            entry.1 = entry.1.max(links);
+            entry.2 = entry.2.saturating_add(count);
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -325,7 +419,7 @@ mod tests {
         sparse.write_all(b"x").expect("sparse tail");
         let cancel = Cancellation::default();
         let profile = Profile::new(true);
-        let bulk = match measure(&root, &cancel, &profile) {
+        let bulk = match measure(&root, &cancel, &profile, None) {
             Err(error) if error.kind() == io::ErrorKind::Unsupported => return,
             result => result.expect("bulk reader must be used on APFS"),
         };
@@ -334,5 +428,56 @@ mod tests {
             super::super::measure(&root, &cancel).expect("portable")
         );
         assert_eq!(profile.entry_count(9), 754);
+    }
+
+    #[test]
+    fn parallel_apfs_accounts_for_links_across_jobs_and_batches() {
+        use std::fs;
+
+        let tree = tempfile::tempdir().expect("fixture");
+        let root = tree.path().join("output");
+        fs::create_dir(&root).expect("output");
+        if !is_apfs(&root) {
+            return;
+        }
+        let subtree = |index: usize| root.join(format!("{index:04}"));
+        for index in 0..DIRECTORY_BATCH + MIN_PARALLEL_CHILDREN {
+            let directory = subtree(index);
+            fs::create_dir(&directory).expect("subtree");
+            fs::write(directory.join("data"), [1; 8192]).expect("file");
+        }
+        fs::hard_link(subtree(0).join("data"), subtree(32).join("link")).expect("shared link");
+        fs::hard_link(
+            subtree(0).join("data"),
+            subtree(DIRECTORY_BATCH).join("link"),
+        )
+        .expect("cross-batch link");
+        fs::hard_link(subtree(1).join("data"), subtree(33).join("link")).expect("shared link");
+        fs::hard_link(subtree(1).join("data"), tree.path().join("outside")).expect("external link");
+        std::os::unix::fs::symlink(tree.path(), subtree(36).join("symlink")).expect("symlink");
+
+        let cancel = Cancellation::default();
+        let serial = Profile::new(true);
+        let parallel = Profile::new(true);
+        let expected = measure(&root, &cancel, &serial, None).expect("serial bulk");
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .expect("workers");
+        let gate = Mutex::new(());
+        let measured = pool
+            .install(|| measure(&root, &cancel, &parallel, Some(&gate)))
+            .expect("parallel bulk");
+        assert_eq!(expected, measured);
+        assert_eq!(
+            expected,
+            super::super::measure(&root, &cancel).expect("portable")
+        );
+        assert_eq!(serial.entry_count(9), parallel.entry_count(9));
+        let _permit = gate.lock().expect("another split");
+        let fallback = pool
+            .install(|| measure(&root, &cancel, &parallel, Some(&gate)))
+            .expect("busy gate");
+        assert_eq!(expected, fallback);
     }
 }

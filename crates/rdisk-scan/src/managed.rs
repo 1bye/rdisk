@@ -380,7 +380,7 @@ pub(crate) fn simulator_inventory(
                         path.to_owned(),
                         "simulator-runtime",
                         format!("{name} runtime"),
-                        crate::walk::measure_profiled(path, cancel, profile)?,
+                        crate::walk::measure_profiled(path, cancel, profile, None)?,
                     )
                 })();
                 match result {
@@ -489,7 +489,7 @@ fn simulator_devices(
                     profile.entries(7, 1);
                     cached.bytes
                 } else {
-                    crate::walk::measure_profiled(&path, cancel, profile)?
+                    crate::walk::measure_profiled(&path, cancel, profile, None)?
                 }
             } else {
                 crate::measure(&path, cancel)?

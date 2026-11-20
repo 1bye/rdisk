@@ -420,6 +420,23 @@ fn primary_action_stops_scanning_and_only_plans_when_ready() {
         3,
         "disabled Clean must not emit a plan"
     );
+
+    window
+        .update(&mut cx, |view, _, cx| {
+            let mut next = view.state.clone();
+            next.phase = Phase::Failed;
+            next.message = format!(
+                "Path changed since scanning. Scan again.\n{}",
+                next.items[0].path.display()
+            );
+            view.set_state(next, cx);
+        })
+        .expect("show stale plan error");
+    draw(&mut cx, window);
+    click(&mut cx, window, gpui::point(px(610.), px(26.)));
+    assert!(
+        matches!(events.borrow().last(), Some(Intent::Scan { root, mode: rdisk_model::ScanMode::Deep, .. }) if root == std::path::Path::new("/fixture"))
+    );
 }
 
 #[test]
