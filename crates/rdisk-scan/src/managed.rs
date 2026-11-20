@@ -9,7 +9,10 @@ use std::{
     fs, io,
     path::{Path, PathBuf},
     process::Command,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -306,7 +309,7 @@ pub fn toolchain_pin(path: &Path) -> String {
 /// # Errors
 /// Returns simctl or malformed JSON errors. Missing simulator storage returns no items.
 pub fn simulators(options: &Options, cancel: &Cancellation) -> io::Result<Vec<Item>> {
-    simulator_devices(options, cancel, None, None, &|_, _| {})
+    simulator_devices(options, cancel, None, None, None, &|_, _| {})
 }
 
 pub(crate) fn simulator_inventory(
@@ -314,6 +317,7 @@ pub(crate) fn simulator_inventory(
     cancel: &Cancellation,
     profile: &crate::profile::Profile,
     previous: Option<&crate::index::Observations>,
+    filesystem_done: &AtomicBool,
     warn: impl Fn(&Path, io::Error) + Sync,
 ) -> Vec<Item> {
     if !cfg!(target_os = "macos") {
@@ -322,8 +326,16 @@ pub(crate) fn simulator_inventory(
     let base = options.home.join("Library/Developer/CoreSimulator");
     let system = Path::new("/Library/Developer/CoreSimulator");
     let assets = Path::new("/System/Library/AssetsV2");
-    let mut found = match simulator_devices(options, cancel, Some(profile), previous, &warn) {
+    let mut found = match simulator_devices(
+        options,
+        cancel,
+        Some(profile),
+        previous,
+        Some(filesystem_done),
+        &warn,
+    ) {
         Ok(items) => items,
+        Err(_) if cancel.is_cancelled() => return Vec::new(),
         Err(error) => {
             warn(&base, error);
             Vec::new()
@@ -422,6 +434,7 @@ fn simulator_devices(
     cancel: &Cancellation,
     profile: Option<&crate::profile::Profile>,
     previous: Option<&crate::index::Observations>,
+    filesystem_done: Option<&AtomicBool>,
     warn: &(impl Fn(&Path, io::Error) + Sync),
 ) -> io::Result<Vec<Item>> {
     let root = options.home.join("Library/Developer/CoreSimulator/Devices");
@@ -519,11 +532,21 @@ fn simulator_devices(
             result => Some(result),
         }
     };
-    if profile.is_some() {
-        devices.par_bridge().filter_map(measure).collect()
-    } else {
-        devices.filter_map(measure).collect()
+    let Some(filesystem_done) = filesystem_done else {
+        return devices.filter_map(measure).collect();
+    };
+    let mut devices = devices;
+    let mut items = Vec::new();
+    // Use spare workers only after the filesystem walk has finished.
+    while !filesystem_done.load(Ordering::Relaxed) {
+        let Some(device) = devices.next() else {
+            return Ok(items);
+        };
+        items.extend(measure(device).transpose()?);
     }
+    let remaining: io::Result<Vec<_>> = devices.par_bridge().filter_map(measure).collect();
+    items.extend(remaining?);
+    Ok(items)
 }
 
 /// Locates the backing storage of a local Docker daemon; remote contexts are rejected.

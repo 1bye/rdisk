@@ -11,7 +11,7 @@ use std::{
     time::Instant,
 };
 
-const PHASES: [&str; 21] = [
+const PHASES: [&str; 22] = [
     "discovery_io",
     "classification",
     "overlap",
@@ -33,6 +33,7 @@ const PHASES: [&str; 21] = [
     "worktree_status",
     "worktree_size",
     "worktree_activity",
+    "filesystem_scan",
 ];
 
 pub(crate) enum WorktreePhase {
@@ -60,6 +61,7 @@ pub(crate) struct Profile {
 struct SlowOperation {
     phase: &'static str,
     path: String,
+    started_ms: f64,
     elapsed_ms: f64,
 }
 
@@ -139,6 +141,7 @@ impl Drop for Span<'_> {
             slowest.push(SlowOperation {
                 phase: PHASES[self.phase],
                 path: self.path.display().to_string(),
+                started_ms: started.duration_since(self.profile.started).as_secs_f64() * 1000.,
                 elapsed_ms: elapsed.as_secs_f64() * 1000.,
             });
             slowest.sort_by(|a, b| b.elapsed_ms.total_cmp(&a.elapsed_ms));

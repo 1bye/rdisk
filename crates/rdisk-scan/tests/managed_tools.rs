@@ -1,8 +1,8 @@
-//! Covers: toolchain references, unavailable-device filtering, and local Docker evidence.
+//! Covers: toolchain references, simulator inventory and cancellation, and local Docker evidence.
 //! Real: detectors, bounded subprocesses, and temporary trees.
 //! Doubles: rustup, simctl, and Docker command output. Requires: POSIX shell.
 
-use rdisk_model::{Bytes, CleanAction, DockerStorage, Selection};
+use rdisk_model::{Bytes, CleanAction, DockerStorage, ScanEvent, Selection};
 use rdisk_scan::{Cancellation, Options, managed};
 use std::{
     collections::BTreeSet,
@@ -10,6 +10,8 @@ use std::{
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::Command,
+    sync::atomic::{AtomicBool, Ordering},
+    time::{Duration, Instant},
 };
 
 fn write(path: &Path, content: &str) {
@@ -78,6 +80,48 @@ fn live_tool_detectors_require_fixture_evidence() {
                 refreshed,
                 rdisk_scan::scan(&options, &cancel, |_| {}).expect("fresh inventory")
             );
+
+            write(&options.home.join("block-simctl"), "");
+            let pid_file = options.home.join("simctl-pid");
+            let cancellation = Cancellation::default();
+            let cancelled = AtomicBool::new(false);
+            let options = Options {
+                workers: Some(2),
+                ..options.clone()
+            };
+            let partial = rdisk_scan::scan(&options, &cancellation, |event| match event {
+                ScanEvent::Sized(item) if item.rule == "npm" => {
+                    let deadline = Instant::now() + Duration::from_secs(2);
+                    while !pid_file.is_file() && Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    assert!(pid_file.is_file(), "simctl must start during discovery");
+                    cancellation.cancel();
+                }
+                ScanEvent::Cancelled => cancelled.store(true, Ordering::Relaxed),
+                _ => {}
+            })
+            .expect("cancel overlap");
+            assert!(cancelled.load(Ordering::Relaxed));
+            assert!(
+                partial
+                    .iter()
+                    .all(|item| !item.rule.starts_with("simulator-"))
+            );
+            let pid = fs::read_to_string(pid_file).expect("simctl process ID");
+            let pid: u32 = pid.trim().parse().expect("numeric simctl process ID");
+            assert!(pid > 0);
+            assert!(
+                !Command::new("/bin/kill")
+                    .arg("-0")
+                    .arg(pid.to_string())
+                    .output()
+                    .expect("check simulator probe process")
+                    .status
+                    .success(),
+                "simctl process must be reaped on cancellation"
+            );
+            fs::remove_file(options.home.join("block-simctl")).expect("reset simctl fixture");
         }
         let docker = managed::docker(&options, &Cancellation::default()).expect("Docker evidence");
         assert_eq!(docker.len(), 1);
@@ -138,6 +182,9 @@ fn live_tool_detectors_require_fixture_evidence() {
         r#"#!/bin/sh
 if [ "$2" = runtime ]; then
   printf '{"fixture":{"path":"%s/Library/Developer/CoreSimulator/Images/fixture.dmg","runtimeIdentifier":"com.apple.CoreSimulator.SimRuntime.iOS-26-0"},"outside":{"path":"%s/outside.dmg"}}\n' "$RDISK_MANAGED_FIXTURE_HOME" "$RDISK_MANAGED_FIXTURE_HOME"
+elif [ -f "$RDISK_MANAGED_FIXTURE_HOME/block-simctl" ]; then
+  printf '%d\n' "$$" > "$RDISK_MANAGED_FIXTURE_HOME/simctl-pid"
+  exec /bin/sleep 30
 else
   printf '%s\n' '{"devices":{"fixture":[{"isAvailable":false,"state":"Shutdown","udid":"00000000-0000-0000-0000-000000000001","name":"Unavailable fixture"},{"isAvailable":true,"state":"Booted","udid":"00000000-0000-0000-0000-000000000002","name":"Keep"}]}}'
 fi
@@ -157,6 +204,7 @@ fi
     }
     let sim = home.join("Library/Developer/CoreSimulator");
     write(&sim.join("Images/fixture.dmg"), "image fixture");
+    write(&home.join(".npm/_cacache/data"), "npm fixture");
     write(&home.join("outside.dmg"), "outside fixture");
     let device_data = sim.join("Devices/00000000-0000-0000-0000-000000000002");
     write(&device_data.join("project/Cargo.toml"), "[package]");

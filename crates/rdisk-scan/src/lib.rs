@@ -367,7 +367,9 @@ fn scan_with(
             }))
             .build()
             .map_err(io::Error::other)?;
-    pool.install(|| {
+    let filesystem_done = AtomicBool::new(false);
+    let scan_filesystem = || {
+        let _span = profile.span(21, &options.root);
         rayon::join(
             || quick.into_par_iter().for_each(|item| state.size(item)),
             || {
@@ -412,43 +414,51 @@ fn scan_with(
                 });
             },
         );
-    });
+        filesystem_done.store(true, Ordering::Relaxed);
+    };
+
+    let simulator_items = if cfg!(target_os = "macos") && options.external_tools {
+        pool.install(|| {
+            rayon::join(scan_filesystem, || {
+                if cancellation.is_cancelled() {
+                    return Vec::new();
+                }
+                let _span = profile.span(9, &options.home);
+                managed::simulator_inventory(
+                    &options,
+                    cancellation,
+                    &profile,
+                    state.previous,
+                    &filesystem_done,
+                    |path, error| state.warn(path, error),
+                )
+            })
+            .1
+        })
+    } else {
+        pool.install(scan_filesystem);
+        Vec::new()
+    };
 
     if options.external_tools && !cancellation.is_cancelled() {
+        // Reserve managed paths after filesystem discovery has claimed its results.
+        state.publish_managed(Ok(simulator_items));
         let pins = state
             .pins
             .lock()
             .map_err(|_| io::Error::other("toolchain reference state poisoned"))?
             .clone();
         pool.install(|| {
-            [0, 1, 2].par_iter().for_each(|kind| {
-                let _span = profile.span(8 + *kind, &options.home);
-                let result = match kind {
-                    0 => managed::toolchains(&options, &pins, cancellation),
-                    1 => Ok(managed::simulator_inventory(
-                        &options,
-                        cancellation,
-                        &profile,
-                        state.previous,
-                        |path, error| state.warn(path, error),
-                    )),
-                    _ => managed::docker(&options, cancellation),
-                };
-                match result {
-                    Ok(items) => {
-                        for item in items {
-                            if state.reserve(&item) {
-                                (state.emit)(ScanEvent::Found(item.clone()));
-                                if let Ok(mut items) = state.items.lock() {
-                                    items.insert(item.path.clone(), item.clone());
-                                }
-                                (state.emit)(ScanEvent::Sized(item));
-                            }
-                        }
-                    }
-                    Err(error) => state.warn(&options.home, error),
-                }
-            });
+            rayon::join(
+                || {
+                    let _span = profile.span(8, &options.home);
+                    state.publish_managed(managed::toolchains(&options, &pins, cancellation));
+                },
+                || {
+                    let _span = profile.span(10, &options.home);
+                    state.publish_managed(managed::docker(&options, cancellation));
+                },
+            );
         });
     }
 
@@ -619,6 +629,23 @@ struct Scan<'a, F> {
 }
 
 impl<F: Fn(ScanEvent) + Sync> Scan<'_, F> {
+    fn publish_managed(&self, result: io::Result<Vec<Item>>) {
+        match result {
+            Ok(items) => {
+                for item in items {
+                    if self.reserve(&item) {
+                        (self.emit)(ScanEvent::Found(item.clone()));
+                        if let Ok(mut current) = self.items.lock() {
+                            current.insert(item.path.clone(), item.clone());
+                        }
+                        (self.emit)(ScanEvent::Sized(item));
+                    }
+                }
+            }
+            Err(error) => self.warn(&self.options.home, error),
+        }
+    }
+
     fn done_discovering(&self) -> bool {
         self.cancellation.is_cancelled()
             || self
