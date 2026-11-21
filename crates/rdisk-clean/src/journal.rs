@@ -1,6 +1,6 @@
 //! Journal-before-move and anchored, no-replace renames protect recoverability.
 
-use rdisk_model::{CleanReport, Identity, Skipped};
+use rdisk_model::{Bytes, CleanReport, Identity, Skipped};
 use rustix::fs::{self as unix, AtFlags, Mode, OFlags, RenameFlags};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -60,8 +60,6 @@ impl Journal {
     }
 
     pub(crate) fn prepare(&mut self) -> io::Result<()> {
-        fs::create_dir_all(&self.trash)?;
-        open_directory(&self.trash)?;
         if let Some(parent) = self.path.parent() {
             fs::create_dir_all(parent)?;
             fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
@@ -103,11 +101,13 @@ impl Journal {
         Ok(())
     }
 
-    pub(crate) fn trash(&mut self, path: &Path, identity: Identity) -> io::Result<()> {
+    pub(crate) fn trash(&mut self, path: &Path, identity: Identity) -> io::Result<Bytes> {
         let name = path
             .file_name()
             .ok_or_else(|| io::Error::other("cannot trash filesystem root"))?;
         let trash = self.trash_directory(path, identity.device)?;
+        // Re-measure before moving so mount points and special files cannot slip in.
+        let bytes = rdisk_scan::measure(path, &rdisk_scan::Cancellation::default())?;
         let destination = trash.join(format!(
             "rdisk-{}-{}",
             Uuid::new_v4(),
@@ -125,7 +125,7 @@ impl Journal {
             write_trash_info(&info, path)?;
         }
         rename_checked(path, &destination, identity)?;
-        Ok(())
+        Ok(bytes)
     }
 
     pub(crate) fn undo(&mut self) -> io::Result<CleanReport> {
@@ -136,11 +136,7 @@ impl Journal {
         };
         let mut keep = Vec::new();
         for entry in self.entries.iter().rev() {
-            // A prepared move may have been interrupted before the rename.
-            if !entry.trashed.try_exists()? && entry.original.try_exists()? {
-                continue;
-            }
-            let result = (|| -> io::Result<()> {
+            let result = (|| -> io::Result<bool> {
                 let expected = self.trash_directory(&entry.original, entry.identity.device)?;
                 if entry.trashed.parent() != Some(expected.as_path()) {
                     return Err(io::Error::other("invalid Trash journal destination"));
@@ -148,15 +144,21 @@ impl Journal {
                 if entry.info != trash_info_path(&expected, &entry.trashed) {
                     return Err(io::Error::other("invalid Trash metadata destination"));
                 }
-                rename_checked(&entry.trashed, &entry.original, entry.identity)
+                // A prepared move may have been interrupted before the rename.
+                if !entry.trashed.try_exists()? && entry.original.try_exists()? {
+                    return Ok(false);
+                }
+                rename_checked(&entry.trashed, &entry.original, entry.identity)?;
+                Ok(true)
             })();
             match result {
-                Ok(()) => {
+                Ok(true) => {
                     if let Some(info) = &entry.info {
                         let _ = fs::remove_file(info);
                     }
                     report.completed.push(entry.original.clone());
                 }
+                Ok(false) => {}
                 Err(error) => {
                     report.skipped.push(Skipped {
                         path: entry.original.clone(),
@@ -174,7 +176,20 @@ impl Journal {
     }
 
     fn trash_directory(&self, source: &Path, device: u64) -> io::Result<PathBuf> {
-        if fs::metadata(&self.trash)?.dev() == device {
+        let mut ancestor = self.trash.as_path();
+        let trash_device = loop {
+            match fs::symlink_metadata(ancestor) {
+                Ok(metadata) => break metadata.dev(),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    ancestor = ancestor.parent().ok_or(error)?;
+                }
+                Err(error) => return Err(self.trash_error(error)),
+            }
+        };
+        if trash_device == device {
+            fs::create_dir_all(&self.trash)
+                .and_then(|()| open_directory(&self.trash).map(drop))
+                .map_err(|error| self.trash_error(error))?;
             return Ok(self.trash.clone());
         }
         let mut mount = source
@@ -217,6 +232,22 @@ impl Journal {
             .create(&trash)?;
         open_directory(&trash)?;
         Ok(trash)
+    }
+
+    fn trash_error(&self, error: io::Error) -> io::Error {
+        let path = self.trash.display();
+        let message = if cfg!(target_os = "macos")
+            && self.trash.file_name().is_some_and(|name| name == ".Trash")
+            && error.kind() == io::ErrorKind::PermissionDenied
+        {
+            format!(
+                "{} Grant Full Disk Access to rdisk in System Settings. ({path})",
+                crate::MACOS_TRASH_ACCESS_DENIED
+            )
+        } else {
+            format!("Cannot open Trash at {path}. {error}")
+        };
+        io::Error::new(error.kind(), message)
     }
 }
 

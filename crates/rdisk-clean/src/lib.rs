@@ -7,12 +7,14 @@ pub use journal::{Journal, TrashEntry};
 use rdisk_model::{Bytes, CleanAction, CleanPlan, CleanReport, Item, Selection, Skipped};
 use rdisk_scan::{Cancellation, Options};
 use std::{
-    collections::BTreeSet,
     fs, io,
     path::{Path, PathBuf},
     process::Command,
 };
 use uuid::Uuid;
+
+/// The status prefix for a denied macOS Trash operation.
+pub const MACOS_TRASH_ACCESS_DENIED: &str = "macOS blocked access to Trash.";
 
 /// A captured list of open paths, or a guard failure that must prevent cleaning.
 #[derive(Clone, Debug)]
@@ -104,7 +106,7 @@ impl Cleaner {
     /// Creates a dry run without moving files or running cleanup tools.
     ///
     /// # Errors
-    /// Rejects unknown IDs, non-matching paths, overlap, and changed filesystem identities.
+    /// Rejects unknown IDs and inaccessible scan roots. Item failures are listed as skips.
     pub fn plan(
         &mut self,
         options: &Options,
@@ -125,36 +127,46 @@ impl Cleaner {
         }
         let selected: Vec<_> = items
             .iter()
-            .filter(|i| selection.0.contains(&i.id))
-            .cloned()
+            .filter(|item| selection.0.contains(&item.id))
             .collect();
-        let mut paths = BTreeSet::new();
-        for item in &selected {
-            if self.journal.protects(&item.path) {
-                return Err(io::Error::other(
-                    "path contains rdisk recovery state or Trash",
-                ));
+        let mut eligible = Vec::new();
+        let mut skipped = Vec::new();
+        for (index, &item) in selected.iter().enumerate() {
+            let validation = (|| {
+                if self.journal.protects(&item.path) {
+                    return Err(io::Error::other(
+                        "path contains rdisk recovery state or Trash",
+                    ));
+                }
+                validate(options, item)?;
+                // A planned ancestor must never move a path reported as skipped.
+                if selected.iter().enumerate().any(|(other_index, other)| {
+                    other_index != index
+                        && (other.path.starts_with(&item.path)
+                            || item.path.starts_with(&other.path))
+                }) {
+                    return Err(io::Error::other("overlapping clean paths"));
+                }
+                Ok(())
+            })();
+            match validation {
+                Ok(()) => eligible.push(item.clone()),
+                Err(error) => skipped.push(Skipped {
+                    path: item.path.clone(),
+                    reason: error.to_string(),
+                }),
             }
-            validate(options, item).map_err(|error| {
-                io::Error::new(error.kind(), format!("{error}\n{}", item.path.display()))
-            })?;
-            if paths
-                .iter()
-                .any(|p: &PathBuf| p.starts_with(&item.path) || item.path.starts_with(p))
-            {
-                return Err(io::Error::other("overlapping clean paths"));
-            }
-            paths.insert(item.path.clone());
         }
         let bytes = Bytes(
-            selected
+            eligible
                 .iter()
                 .fold(0u64, |n, i| n.saturating_add(i.bytes.0)),
         );
         let plan = CleanPlan {
             id: Uuid::new_v4().to_string(),
             root,
-            items: selected,
+            items: eligible,
+            skipped,
             bytes,
         };
         self.pending = Some(plan.clone());
@@ -189,23 +201,26 @@ impl Cleaner {
             return Err(io::Error::other("scan boundary changed"));
         }
         self.journal.prepare()?;
-        let mut report = CleanReport::default();
+        let mut report = CleanReport {
+            skipped: plan.skipped,
+            ..CleanReport::default()
+        };
         for item in plan.items {
             progress(&item.path);
             let result = (|| -> io::Result<()> {
                 validate(options, &item)?;
                 in_use.check(&item.path)?;
-                // Re-measure every matched subtree so mount points and special files cannot slip in.
-                let bytes = rdisk_scan::measure(&item.path, &Cancellation::default())?;
                 match &item.action {
                     CleanAction::Inspect => {
                         return Err(io::Error::other("read-only inventory item"));
                     }
                     CleanAction::Trash => {
-                        self.journal.trash(&item.path, item.identity)?;
+                        let bytes = self.journal.trash(&item.path, item.identity)?;
                         report.trashed.0 = report.trashed.0.saturating_add(bytes.0);
                     }
                     CleanAction::Tool(tool) => {
+                        // Check the entire subtree before running the tool.
+                        rdisk_scan::measure(&item.path, &Cancellation::default())?;
                         let freed = tools::run(tool, &item.path, options)?;
                         report.freed.0 = report.freed.0.saturating_add(freed.0);
                     }
@@ -255,7 +270,7 @@ fn validate(options: &Options, item: &Item) -> io::Result<()> {
     let root = fs::canonicalize(&options.root)?;
     if item.path == root || !rdisk_scan::safe_ancestry(&root, &item.path) {
         return Err(io::Error::other(
-            "path escaped scan root or contains a symlink",
+            "Path is missing, inaccessible, or has unsafe ancestry. Scan again.",
         ));
     }
     let m = fs::symlink_metadata(&item.path)?;

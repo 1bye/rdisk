@@ -25,10 +25,13 @@ fn explicitly_selected_inventory_cannot_be_planned() {
     let id = items[0].id.clone();
     items[0].action = CleanAction::Inspect;
     let selection = Selection([id].into());
-    let error = cleaner
+    let plan = cleaner
         .plan(&options, &items, &selection)
-        .expect_err("read-only");
-    assert!(error.to_string().contains("read-only"));
+        .expect("read-only item is skipped");
+    assert!(plan.items.is_empty());
+    assert_eq!(plan.skipped.len(), 1);
+    assert_eq!(plan.skipped[0].path, items[0].path);
+    assert!(plan.skipped[0].reason.contains("read-only"));
     assert!(items[0].path.exists());
 }
 
@@ -65,12 +68,16 @@ fn nested_source_edits_block_stale_selection_at_plan_and_execution() {
         rdisk_scan::identity(&fs::metadata(&items[0].path).expect("metadata")),
         items[0].identity
     );
-    let error = cleaner
+    let skipped = cleaner
         .plan(&options, &items, &selection)
-        .expect_err("project became active")
-        .to_string();
-    assert!(error.contains("Path is no longer stale. Scan again."));
-    assert!(error.contains(items[0].path.to_str().expect("fixture path")));
+        .expect("review after project became active");
+    assert!(skipped.items.is_empty());
+    assert_eq!(skipped.skipped[0].path, items[0].path);
+    assert!(
+        skipped.skipped[0]
+            .reason
+            .contains("Path is no longer stale. Scan again.")
+    );
     stamp(&source, 1000);
     let plan = cleaner
         .plan(&options, &items, &selection)
@@ -84,34 +91,45 @@ fn nested_source_edits_block_stale_selection_at_plan_and_execution() {
 }
 
 #[test]
-fn a_changed_path_is_reported_and_requires_a_new_plan() {
-    let (_tree, options, items, mut cleaner) = fixture();
+fn a_changed_path_is_skipped_while_valid_items_can_be_cleaned() {
+    let (_tree, options, _, mut cleaner) = fixture();
+    let path = options.home.join(".npm/_cacache");
+    let good = options.home.join("Library/Caches/fixture");
+    fs::create_dir_all(&good).expect("second cache");
+    fs::write(good.join("data"), "rebuildable").expect("second cache data");
+    let items = rdisk_scan::scan(&options, &Cancellation::default(), |_| {}).expect("scan");
     let selection = Selection::automatic(&items);
     let old = cleaner
         .plan(&options, &items, &selection)
         .expect("initial plan");
-    let path = &items[0].path;
+    assert_eq!(old.items.len(), 2);
     fs::write(path.join("new"), [1; 8192]).expect("changed cache");
-    let error = cleaner
+    let partial = cleaner
         .plan(&options, &items, &selection)
-        .expect_err("changed path");
-    assert!(
-        error
-            .to_string()
-            .contains(path.to_str().expect("fixture path"))
-    );
-    assert!(error.to_string().contains("Scan again"));
+        .expect("plan with a skipped path");
+    assert_eq!(partial.items.len(), 1);
+    assert_eq!(partial.items[0].path, good);
+    assert_eq!(partial.bytes, partial.items[0].bytes);
+    assert_eq!(partial.skipped.len(), 1);
+    assert_eq!(partial.skipped[0].path, path);
+    assert!(partial.skipped[0].reason.contains("Scan again"));
     assert!(
         cleaner
             .run(&old.id, &options, &InUse::Paths(vec![]), |_| {})
             .is_err()
     );
+    let report = cleaner
+        .run(&partial.id, &options, &InUse::Paths(vec![]), |_| {})
+        .expect("clean remaining eligible item");
+    assert_eq!(report.completed, [good]);
+    assert_eq!(report.skipped, partial.skipped);
+    assert!(path.join("new").exists());
     let refreshed = rdisk_scan::scan(&options, &Cancellation::default(), |_| {}).expect("rescan");
     let plan = cleaner
         .plan(&options, &refreshed, &Selection::automatic(&refreshed))
         .expect("new plan");
     assert_ne!(plan.id, old.id);
-    assert_eq!(&plan.items[0].path, path);
+    assert_eq!(plan.items[0].path, path);
 }
 
 #[test]
@@ -182,18 +200,80 @@ fn in_use_and_unavailable_guards_leave_files_untouched() {
 }
 
 #[test]
+fn unavailable_trash_skips_moves_and_continues_with_approved_tools() {
+    use std::{os::unix::fs::PermissionsExt, process::Command};
+
+    const FIXTURE: &str = "RDISK_TEST_SKIPPED_TRASH";
+    if let Some(path) = std::env::var_os(FIXTURE) {
+        let root = fs::canonicalize(path).expect("canonical fixture");
+        let home = root.join("home");
+        let cache = home.join(".npm/_cacache");
+        let uv = home.join("Library/Caches/uv");
+        let options = Options::new(home.clone(), home);
+        let mut items = rdisk_scan::scan(&options, &Cancellation::default(), |_| {}).expect("scan");
+        items.sort_by_key(|item| !matches!(item.action, CleanAction::Trash));
+        let mut cleaner =
+            Cleaner::new(root.join("state/journal.json"), root.join("trash")).expect("cleaner");
+        let plan = cleaner
+            .plan(&options, &items, &Selection::automatic(&items))
+            .expect("review both actions");
+        assert_eq!(plan.items.len(), 2);
+        let report = cleaner
+            .run(&plan.id, &options, &InUse::Paths(vec![]), |_| {})
+            .expect("partial cleanup");
+        assert_eq!(report.completed, std::slice::from_ref(&uv));
+        assert_eq!(report.skipped.len(), 1);
+        assert_eq!(report.skipped[0].path, cache);
+        assert!(report.skipped[0].reason.contains("Cannot open Trash"));
+        assert!(cache.join("data").exists());
+        assert!(uv.join("tool-ran").exists());
+        assert!(!report.undo_available);
+        return;
+    }
+
+    let (tree, options, _, _) = fixture();
+    let uv = options.home.join("Library/Caches/uv");
+    fs::create_dir_all(&uv).expect("fixture cache");
+    fs::write(uv.join("data"), "fixture").expect("cache entry");
+    fs::write(tree.path().join("trash"), "unavailable directory").expect("blocked Trash");
+    let tool = tree.path().join("uv");
+    fs::write(
+        &tool,
+        "#!/bin/sh\n[ \"$1 $2 $3\" = 'cache clean --cache-dir' ] && : > \"$4/tool-ran\"\n",
+    )
+    .expect("fake cache cleaner");
+    fs::set_permissions(&tool, fs::Permissions::from_mode(0o700)).expect("make tool executable");
+    let output = Command::new(std::env::current_exe().expect("test binary"))
+        .args([
+            "--exact",
+            "unavailable_trash_skips_moves_and_continues_with_approved_tools",
+        ])
+        .env(FIXTURE, tree.path())
+        .env("PATH", tree.path())
+        .output()
+        .expect("run with fixture tool");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+}
+
+#[test]
 fn changed_ancestry_and_forged_rule_paths_are_rejected() {
     let (_tree, options, items, mut cleaner) = fixture();
     let mut forged = items.clone();
     forged[0].path = options.home.join("Documents");
     fs::create_dir(&forged[0].path).expect("documents");
     forged[0].identity = rdisk_scan::identity(&fs::metadata(&forged[0].path).expect("metadata"));
+    let rejected = cleaner
+        .plan(&options, &forged, &Selection::automatic(&forged))
+        .expect("review forged path");
     assert!(
-        cleaner
-            .plan(&options, &forged, &Selection::automatic(&forged))
-            .is_err(),
+        rejected.items.is_empty(),
         "arbitrary paths cannot become cleanable"
     );
+    assert_eq!(rejected.skipped[0].path, forged[0].path);
     let plan = cleaner
         .plan(&options, &items, &Selection::automatic(&items))
         .expect("plan");
@@ -226,6 +306,22 @@ fn undo_never_overwrites_recreated_output() {
         "keep"
     );
     assert!(report.undo_available);
+}
+
+#[test]
+fn overlapping_selection_cannot_move_a_skipped_path_through_its_parent() {
+    let (_tree, options, mut items, mut cleaner) = fixture();
+    let mut child = items[0].clone();
+    child.id = "fixture:nested".into();
+    child.path = child.path.join("data");
+    items.push(child);
+    let plan = cleaner
+        .plan(&options, &items, &Selection::automatic(&items))
+        .expect("review overlapping selection");
+    assert!(plan.items.is_empty());
+    assert_eq!(plan.skipped.len(), 2);
+    assert!(plan.skipped[0].reason.contains("overlapping"));
+    assert!(items[1].path.exists());
 }
 
 #[test]
@@ -328,11 +424,13 @@ fn recovery_state_cannot_be_selected_for_cleaning() {
         .expect("cache candidate");
     let mut cleaner =
         Cleaner::new(directory.join("journal.json"), tree.path().join("trash")).expect("cleaner");
+    let plan = cleaner
+        .plan(&options, &items, &Selection([item.id.clone()].into()))
+        .expect("review recovery state");
     assert!(
-        cleaner
-            .plan(&options, &items, &Selection([item.id.clone()].into()))
-            .is_err(),
+        plan.items.is_empty(),
         "Undo state must not be moved by its own plan"
     );
+    assert_eq!(plan.skipped[0].path, directory);
     assert!(directory.join("data").exists());
 }

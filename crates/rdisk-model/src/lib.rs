@@ -333,6 +333,9 @@ pub struct CleanPlan {
     pub root: PathBuf,
     /// Exact items approved at planning time.
     pub items: Vec<Item>,
+    /// Selected paths excluded by validation before approval.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped: Vec<Skipped>,
     /// Estimated unique bytes; moving to Trash retains disk usage until emptied.
     pub bytes: Bytes,
 }
