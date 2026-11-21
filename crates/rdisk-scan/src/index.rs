@@ -33,10 +33,13 @@ impl Changes {
                     let cache = self.cache.as_ref().is_some_and(|cache| {
                         path == cache
                             || (path.parent() == cache.parent()
-                                && path
-                                    .file_name()
-                                    .and_then(|name| name.to_str())
-                                    .is_some_and(|name| name.starts_with(".rdisk-scan-cache-")))
+                                && (path.file_name().is_some_and(crate::map::is_cache_file)
+                                    || path
+                                        .file_name()
+                                        .and_then(|name| name.to_str())
+                                        .is_some_and(|name| {
+                                            name.starts_with(".rdisk-scan-cache-")
+                                        })))
                     });
                     let probe = self
                         .temporary

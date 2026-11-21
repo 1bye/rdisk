@@ -4,7 +4,7 @@
 //! Requires: view-test-support and bundled fonts; no native GPU or real home.
 
 use super::*;
-use rdisk_model::{Identity, Selection};
+use rdisk_model::{Identity, Selection, Tier, VolumeKind};
 
 fn state(count: usize) -> State {
     let items = (0..count)
@@ -39,6 +39,12 @@ fn state(count: usize) -> State {
     }
 }
 
+fn disk_view(state: State, cx: &mut Context<DiskView>) -> DiskView {
+    let mut view = DiskView::new(state, cx);
+    view.home = false;
+    view
+}
+
 fn test_context() -> gpui::TestAppContext {
     let cx = gpui::TestAppContext::single();
     cx.update(|cx| {
@@ -57,6 +63,65 @@ fn draw(cx: &mut gpui::TestAppContext, window: gpui::WindowHandle<DiskView>) {
     cx.run_until_parked();
     cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
         .expect("draw fixture");
+}
+
+#[test]
+fn cleanup_report_reveals_skips_above_inventory() {
+    let mut cx = test_context();
+    let window = cx.open_window(gpui::size(px(860.), px(560.)), |_, cx| {
+        disk_view(state(80), cx)
+    });
+    window
+        .update(&mut cx, |view, _, cx| {
+            view.list.scroll_to(gpui::ListOffset {
+                item_ix: 40,
+                offset_in_item: px(0.),
+            });
+            let mut next = view.state.clone();
+            next.phase = Phase::Cleaned;
+            next.report = Some(rdisk_model::CleanReport {
+                skipped: vec![rdisk_model::Skipped {
+                    path: next.items[0].path.clone(),
+                    reason: "macOS blocked access to Trash.".into(),
+                }],
+                ..Default::default()
+            });
+            view.set_state(next, cx);
+            assert_eq!(view.rows[0].kind, ContentRow::Skipped(0));
+            assert_eq!(view.list.logical_scroll_top().item_ix, 0);
+        })
+        .expect("reveal cleanup skips");
+    draw(&mut cx, window);
+}
+
+#[test]
+fn skipped_only_plan_can_be_closed_with_the_keyboard() {
+    let mut cx = test_context();
+    let window = cx.open_window(gpui::size(px(860.), px(560.)), |_, cx| {
+        let mut state = state(1);
+        state.plan = Some(rdisk_model::CleanPlan {
+            id: "fixture-plan".into(),
+            root: state.root.clone(),
+            items: vec![],
+            skipped: vec![rdisk_model::Skipped {
+                path: state.items[0].path.clone(),
+                reason: "Path changed since scanning. Scan again.".into(),
+            }],
+            bytes: Bytes(0),
+        });
+        DiskView::new(state, cx)
+    });
+    let events = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let _subscription = window
+        .update(&mut cx, |_, _, cx| {
+            let events = events.clone();
+            cx.subscribe_self(move |_, event: &Intent, _| events.borrow_mut().push(event.clone()))
+        })
+        .expect("subscribe to plan actions");
+    draw(&mut cx, window);
+    press_key(&mut cx, window, "tab");
+    press_key(&mut cx, window, "enter");
+    assert!(matches!(events.borrow().as_slice(), [Intent::DismissPlan]));
 }
 
 fn press_key(cx: &mut gpui::TestAppContext, window: gpui::WindowHandle<DiskView>, key: &str) {
@@ -117,15 +182,22 @@ fn docker_usage_expands_the_existing_list_row() {
     let window = cx.open_window(gpui::size(px(740.), px(420.)), |_, cx| {
         let mut fixture = state(1);
         fixture.items[0].rule = "docker-cache".into();
-        DiskView::new(fixture, cx)
+        disk_view(fixture, cx)
     });
+    draw(&mut cx, window);
+    let item = cx.read(|cx| window.read(cx).unwrap().list.bounds_for_item(0).unwrap());
+    click(
+        &mut cx,
+        window,
+        gpui::point(item.left() + px(100.), item.center().y),
+    );
     draw(&mut cx, window);
     let before = cx.read(|cx| {
         window
             .read(cx)
             .unwrap()
             .list
-            .bounds_for_item(1)
+            .bounds_for_item(0)
             .unwrap()
             .size
             .height
@@ -145,7 +217,7 @@ fn docker_usage_expands_the_existing_list_row() {
     draw(&mut cx, window);
     cx.read(|cx| {
         let view = window.read(cx).unwrap();
-        assert!(view.list.bounds_for_item(1).unwrap().size.height >= before + px(22.));
+        assert!(view.list.bounds_for_item(0).unwrap().size.height >= before + px(22.));
     });
 }
 
@@ -170,7 +242,7 @@ fn add_host_modal_traps_focus_and_blocks_background_interactions() {
         (view.list.viewport_bounds(), view.list.logical_scroll_top())
     });
 
-    click(&mut cx, window, gpui::point(px(100.), px(396.)));
+    click(&mut cx, window, gpui::point(px(660.), px(26.)));
     draw(&mut cx, window);
     window
         .update(&mut cx, |view, window, _| {
@@ -281,32 +353,37 @@ fn add_host_modal_traps_focus_and_blocks_background_interactions() {
 }
 
 #[test]
-fn disk_navigation_and_scan_are_separate_actions_in_the_empty_layout() {
+fn home_opens_disks_quick_scan_and_back_and_keeps_cached_scan_summaries() {
     let mut cx = test_context();
     let events = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
     let window = cx.open_window(gpui::size(px(740.), px(420.)), |_, cx| {
-        let mut state = state(0);
-        state.phase = Phase::Idle;
-        state.hosts.insert(
-            "fixture".into(),
+        let mut initial = state(0);
+        initial.phase = Phase::Idle;
+        initial.root = "/other".into();
+        initial.host = "local".into();
+        initial.hosts.insert(
+            "local".into(),
             crate::Host {
                 machine: rdisk_model::Machine {
-                    id: "fixture".into(),
-                    name: "Fixture".into(),
+                    id: "local".into(),
+                    name: "This Mac".into(),
                     ssh: None,
                 },
-                volumes: vec![rdisk_model::Volume {
-                    mount: "/fixture".into(),
-                    name: "Fixture disk".into(),
-                    kind: VolumeKind::Ssd,
-                    capacity: Bytes(1000),
-                    free: Bytes(500),
-                    removable: false,
-                    external: false,
-                }],
+                volumes: [("/fixture", "Fixture disk"), ("/other", "Other disk")]
+                    .into_iter()
+                    .map(|(mount, name)| Volume {
+                        mount: mount.into(),
+                        name: name.into(),
+                        kind: VolumeKind::Ssd,
+                        capacity: Bytes(100_000),
+                        free: Bytes(5000),
+                        removable: false,
+                        external: false,
+                    })
+                    .collect(),
             },
         );
-        DiskView::new(state, cx)
+        DiskView::new(initial, cx)
     });
     let captured = events.clone();
     let _subscription = window
@@ -315,44 +392,271 @@ fn disk_navigation_and_scan_are_separate_actions_in_the_empty_layout() {
                 captured.borrow_mut().push(intent.clone())
             })
         })
-        .expect("subscribe to intents");
+        .expect("subscribe to disk intents");
+
     draw(&mut cx, window);
-    click(&mut cx, window, gpui::point(px(100.), px(100.)));
+    assert!(cx.read(|cx| window.read(cx).unwrap().home));
+    click(&mut cx, window, gpui::point(px(105.), px(116.)));
     assert!(
-        matches!(events.borrow().as_slice(), [Intent::OpenDisk { root, .. }] if root == std::path::Path::new("/fixture"))
+        matches!(events.borrow().as_slice(),[Intent::OpenDisk {root,..}] if root==std::path::Path::new("/fixture"))
     );
     window
-        .update(&mut cx, |view, window, cx| {
-            assert_eq!(
-                view.rows.len(),
-                Category::ALL.len(),
-                "idle view has no footer"
-            );
-            assert_eq!(
-                view.rows
-                    .iter()
-                    .filter(|row| matches!(row.kind, ContentRow::Category(_)))
-                    .count(),
-                Category::ALL.len()
-            );
-            assert!(
-                !view
-                    .rows
-                    .iter()
-                    .any(|row| matches!(row.kind, ContentRow::Item(_)))
-            );
-            view.clean_focus.focus(window, cx);
+        .update(&mut cx, |view, _, cx| {
+            let mut fixture = state(1);
+            fixture.host = "local".into();
+            fixture.hosts = view.state.hosts.clone();
+            fixture.disk_name = "Fixture disk".into();
+            fixture.scan_finished_at = Some(SystemTime::now());
+            view.set_state(fixture, cx);
         })
-        .expect("focus Scan");
+        .expect("finish disk scan");
     draw(&mut cx, window);
+    assert!(!cx.read(|cx| window.read(cx).unwrap().home));
+
+    click(&mut cx, window, gpui::point(px(175.), px(26.)));
+    draw(&mut cx, window);
+    assert!(cx.read(|cx| window.read(cx).unwrap().disk_menu));
+    press_key(&mut cx, window, "escape");
+    assert!(!cx.read(|cx| window.read(cx).unwrap().disk_menu));
+
+    click(&mut cx, window, gpui::point(px(110.), px(26.)));
+    draw(&mut cx, window);
+    assert!(cx.read(|cx| window.read(cx).unwrap().home));
+    click(&mut cx, window, gpui::point(px(645.), px(190.)));
+    assert!(
+        matches!(events.borrow().last(),Some(Intent::Scan {root,mode:ScanMode::Quick,..}) if root==std::path::Path::new("/other")),
+        "{:?}",
+        events.borrow()
+    );
+    window
+        .update(&mut cx, |view, _, cx| {
+            let mut other = view.state.clone();
+            other.root = "/other".into();
+            other.phase = Phase::Scanning;
+            other.scan_finished_at = None;
+            view.set_state(other, cx);
+            let summary = view
+                .summaries
+                .get(&("local".into(), "/fixture".into()))
+                .expect("last scan retained after disk switch");
+            assert_eq!(summary.selected, 4096);
+        })
+        .unwrap();
+}
+
+#[test]
+fn map_tab_starts_explicitly_and_drills_with_keyboard_and_breadcrumb() {
+    use rdisk_model::{MapKind, MapNode, MapSnapshot};
+
+    let mut cx = test_context();
+    let events = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let window = cx.open_window(gpui::size(px(960.), px(620.)), |_, cx| {
+        disk_view(state(2), cx)
+    });
+    let captured = events.clone();
+    let _subscription = window
+        .update(&mut cx, |_, _, cx| {
+            cx.subscribe_self(move |_, intent: &Intent, _| {
+                captured.borrow_mut().push(intent.clone())
+            })
+        })
+        .expect("subscribe to map intents");
+    let click_control = |cx: &mut gpui::TestAppContext, selector| {
+        let bounds = gpui::VisualTestContext::from_window(window.into(), cx)
+            .debug_bounds(selector)
+            .expect("map control is rendered");
+        click(cx, window, bounds.center());
+    };
+    draw(&mut cx, window);
+    click_control(&mut cx, "tab-map");
+    draw(&mut cx, window);
+    assert!(cx.read(|cx| window.read(cx).unwrap().map_view.active));
+    assert!(
+        events.borrow().is_empty(),
+        "switching tabs must not start a map"
+    );
+    click_control(&mut cx, "map-start");
+    assert!(matches!(events.borrow().as_slice(), [Intent::Map]));
+
+    fn folder(name: &str, size: u64, children: Vec<MapNode>) -> MapNode {
+        MapNode {
+            name: name.into(),
+            kind: MapKind::Directory,
+            bytes: Bytes(size),
+            files: 1,
+            modified: 0,
+            children,
+        }
+    }
+    window
+        .update(&mut cx, |view, window, cx| {
+            let root = folder(
+                "fixture",
+                81_920,
+                vec![
+                    folder(
+                        "project-00000",
+                        65_536,
+                        vec![folder("target", 61_440, vec![])],
+                    ),
+                    folder(
+                        "project-00001",
+                        16_384,
+                        vec![folder("target", 12_288, vec![])],
+                    ),
+                ],
+            );
+            let mut next = view.state.clone();
+            next.map = Some(Arc::new(MapSnapshot {
+                root: next.root.clone(),
+                tree: root,
+                measured: Bytes(81_920),
+                used: Bytes(163_840),
+                cached: false,
+                complete: true,
+            }));
+            view.set_state(next, cx);
+            view.map_view.keyboard.focus(window, cx);
+        })
+        .expect("publish map");
+    draw(&mut cx, window);
+    press_key(&mut cx, window, "down");
+    press_key(&mut cx, window, "enter");
+    draw(&mut cx, window);
+    assert_eq!(
+        cx.read(|cx| window.read(cx).unwrap().map_view.location_depth()),
+        1
+    );
+    click_control(&mut cx, "map-crumb-0");
+    draw(&mut cx, window);
+    assert_eq!(
+        cx.read(|cx| window.read(cx).unwrap().map_view.location_depth()),
+        0
+    );
+    press_key(&mut cx, window, "down");
+    draw(&mut cx, window);
+    click_control(&mut cx, "map-show-items");
+    draw(&mut cx, window);
+    cx.read(|cx| {
+        let view = window.read(cx).unwrap();
+        assert!(!view.map_view.active, "Show items opens Clean");
+        assert_eq!(
+            view.item_filter,
+            Some(BTreeSet::from(["rust:00000".into()]))
+        );
+        assert_eq!(view.rows.len(), 1);
+    });
+}
+
+#[test]
+fn row_actions_reveal_and_exclude_only_the_expanded_project() {
+    let mut cx = test_context();
+    let events = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let window = cx.open_window(gpui::size(px(960.), px(620.)), |_, cx| {
+        let mut fixture = state(2);
+        fixture.host = "local".into();
+        disk_view(fixture, cx)
+    });
+    let captured = events.clone();
+    let _subscription = window
+        .update(&mut cx, |_, _, cx| {
+            cx.subscribe_self(move |_, intent: &Intent, _| {
+                captured.borrow_mut().push(intent.clone())
+            })
+        })
+        .unwrap();
+    draw(&mut cx, window);
+    let first = cx.read(|cx| window.read(cx).unwrap().list.bounds_for_item(0).unwrap());
+    click(
+        &mut cx,
+        window,
+        gpui::point(first.left() + px(100.), first.top() + px(18.)),
+    );
+    draw(&mut cx, window);
+    cx.read(|cx| {
+        let view = window.read(cx).unwrap();
+        assert_eq!(view.expanded_item.as_deref(), Some("rust:00000"));
+        assert!(view.list.bounds_for_item(0).unwrap().size.height > px(ITEM_HEIGHT));
+    });
+    if cfg!(target_os = "macos") {
+        click(
+            &mut cx,
+            window,
+            gpui::point(first.right() - px(135.), first.top() + px(18.)),
+        );
+        assert!(
+            events
+                .borrow()
+                .iter()
+                .any(|intent| matches!(intent,Intent::Reveal(id) if id=="rust:00000"))
+        );
+    }
+    click(
+        &mut cx,
+        window,
+        gpui::point(first.right() - px(103.), first.top() + px(18.)),
+    );
+    draw(&mut cx, window);
+    cx.read(|cx| {
+        let view = window.read(cx).unwrap();
+        assert_eq!(view.rows.len(), 1);
+        assert_eq!(view.rows[0].key, "item-rust:00001");
+        assert_eq!(view.cleaned_totals(), (4096, 4096));
+    });
+    window
+        .update(&mut cx, |view, window, cx| {
+            view.clean_focus.focus(window, cx)
+        })
+        .unwrap();
     press_key(&mut cx, window, "enter");
     assert!(
-        matches!(events.borrow().as_slice(), [Intent::OpenDisk { .. }, Intent::Scan { root, mode: rdisk_model::ScanMode::Quick, .. }] if root == std::path::Path::new("/fixture"))
+        matches!(events.borrow().last(),Some(Intent::Plan {excluded}) if excluded==&["rust:00000"])
     );
-    click(&mut cx, window, gpui::point(px(610.), px(26.)));
-    assert!(
-        matches!(events.borrow().last(), Some(Intent::Scan { root, mode: rdisk_model::ScanMode::Deep, .. }) if root == std::path::Path::new("/fixture"))
-    );
+}
+
+#[test]
+fn review_groups_by_action_and_traps_focus_on_visible_buttons() {
+    let mut cx = test_context();
+    let events = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let window = cx.open_window(gpui::size(px(960.), px(620.)), |_, cx| {
+        let mut fixture = state(2);
+        fixture.items[1].action = CleanAction::Tool(Tool::Uv);
+        fixture.plan = Some(rdisk_model::CleanPlan {
+            id: "review-token".into(),
+            root: fixture.root.clone(),
+            items: fixture.items.clone(),
+            skipped: vec![],
+            bytes: Bytes(8192),
+        });
+        disk_view(fixture, cx)
+    });
+    let captured = events.clone();
+    let _subscription = window
+        .update(&mut cx, |_, _, cx| {
+            cx.subscribe_self(move |_, intent: &Intent, _| {
+                captured.borrow_mut().push(intent.clone())
+            })
+        })
+        .unwrap();
+    draw(&mut cx, window);
+    window
+        .update(&mut cx, |view, window, _| {
+            let [trash, tools] = review_groups(view.state.plan.as_ref().unwrap());
+            assert_eq!(trash.items[0].id, "rust:00000");
+            assert_eq!(tools.items[0].id, "rust:00001");
+            assert_eq!(view.plan_groups, BTreeSet::from([1]));
+            assert!(view.sheet_focus[2].is_focused(window));
+        })
+        .unwrap();
+    press_key(&mut cx, window, "shift-tab");
+    press_key(&mut cx, window, "shift-tab");
+    press_key(&mut cx, window, "enter");
+    assert!(cx.read(|cx| window.read(cx).unwrap().plan_groups.contains(&0)));
+    press_key(&mut cx, window, "shift-tab");
+    press_key(&mut cx, window, "enter");
+    assert!(matches!(events.borrow().as_slice(),[Intent::Clean(id)] if id=="review-token"));
+    press_key(&mut cx, window, "escape");
+    assert!(matches!(events.borrow().last(), Some(Intent::DismissPlan)));
 }
 
 #[test]
@@ -364,7 +668,7 @@ fn primary_action_stops_scanning_and_only_plans_when_ready() {
         state.phase = Phase::Scanning;
         state.needs_disk_access = true;
         state.message = "/private/scan/path/should-not-appear".into();
-        DiskView::new(state, cx)
+        disk_view(state, cx)
     });
     let captured = events.clone();
     let _subscription = window
@@ -379,17 +683,6 @@ fn primary_action_stops_scanning_and_only_plans_when_ready() {
     press_key(&mut cx, window, "enter");
     assert!(matches!(events.borrow().as_slice(), [Intent::Cancel]));
 
-    let position = cx.read(|cx| {
-        let view = window.read(cx).expect("view");
-        let notice = view.list.bounds_for_item(0).expect("visible access notice");
-        gpui::point(notice.right() - px(78.), notice.center().y)
-    });
-    click(&mut cx, window, position);
-    assert!(matches!(
-        events.borrow().as_slice(),
-        [Intent::Cancel, Intent::AllowDiskAccess]
-    ));
-
     window
         .update(&mut cx, |view, window, cx| {
             let mut next = view.state.clone();
@@ -403,7 +696,7 @@ fn primary_action_stops_scanning_and_only_plans_when_ready() {
     press_key(&mut cx, window, "enter");
     assert!(matches!(
         events.borrow().as_slice(),
-        [Intent::Cancel, Intent::AllowDiskAccess, Intent::Plan]
+        [Intent::Cancel, Intent::Plan { .. }]
     ));
 
     window
@@ -417,7 +710,7 @@ fn primary_action_stops_scanning_and_only_plans_when_ready() {
     press_key(&mut cx, window, "enter");
     assert_eq!(
         events.borrow().len(),
-        3,
+        2,
         "disabled Clean must not emit a plan"
     );
 
@@ -433,7 +726,7 @@ fn primary_action_stops_scanning_and_only_plans_when_ready() {
         })
         .expect("show stale plan error");
     draw(&mut cx, window);
-    click(&mut cx, window, gpui::point(px(610.), px(26.)));
+    click(&mut cx, window, gpui::point(px(626.), px(26.)));
     assert!(
         matches!(events.borrow().last(), Some(Intent::Scan { root, mode: rdisk_model::ScanMode::Deep, .. }) if root == std::path::Path::new("/fixture"))
     );
@@ -443,7 +736,7 @@ fn primary_action_stops_scanning_and_only_plans_when_ready() {
 fn streamed_snapshots_preserve_rows_when_order_is_unchanged() {
     let mut cx = test_context();
     let window = cx.open_window(gpui::size(px(860.), px(560.)), |_, cx| {
-        DiskView::new(state(5000), cx)
+        disk_view(state(5000), cx)
     });
     let started = std::time::Instant::now();
     window
@@ -480,7 +773,7 @@ fn streamed_snapshots_preserve_rows_when_order_is_unchanged() {
             let mut next = view.state.clone();
             next.items[4999].bytes = Bytes(1_000_000);
             view.set_state(next, cx);
-            assert_eq!(view.rows[1].key, "item-rust:04999");
+            assert_eq!(view.rows[0].key, "item-rust:04999");
             let top = view.list.logical_scroll_top();
             assert_eq!(view.rows[top.item_ix].key, key);
             assert_eq!(view.rows[top.item_ix].focus, focus);
@@ -495,16 +788,16 @@ fn streamed_snapshots_preserve_rows_when_order_is_unchanged() {
             view.set_state(next, cx);
             assert_eq!(
                 view.rows.len(),
-                5001,
+                5000,
                 "one project must remain one grouped row"
             );
-            assert_eq!(view.rows[1].kind, ContentRow::Item(vec![4999, 5000]));
+            assert_eq!(view.rows[0].kind, ContentRow::Item(vec![4999, 5000]));
 
             let mut next = view.state.clone();
             next.items.remove(0);
             view.set_state(next, cx);
-            assert_eq!(view.rows.len(), 5000);
-            assert_eq!(view.rows[1].kind, ContentRow::Item(vec![4998, 4999]));
+            assert_eq!(view.rows.len(), 4999);
+            assert_eq!(view.rows[0].kind, ContentRow::Item(vec![4998, 4999]));
 
             let mut next = view.state.clone();
             next.host = "another-host".into();
@@ -522,14 +815,14 @@ fn streamed_snapshots_preserve_rows_when_order_is_unchanged() {
 fn large_list_only_builds_the_viewport_and_preserves_its_anchor() {
     let mut cx = test_context();
     let window = cx.open_window(gpui::size(px(860.), px(560.)), |_, cx| {
-        DiskView::new(state(5000), cx)
+        disk_view(state(5000), cx)
     });
     draw(&mut cx, window);
     // Settle the post-layout height estimates as a native event loop would.
     draw(&mut cx, window);
     cx.read(|cx| {
         let view = window.read(cx).expect("view");
-        assert_eq!(view.rows.len(), 5001);
+        assert_eq!(view.rows.len(), 5000);
         assert!(!view.rendered_rows.is_empty());
         assert!(
             view.rendered_rows.len() < 64,
@@ -611,19 +904,17 @@ fn large_list_only_builds_the_viewport_and_preserves_its_anchor() {
         })
         .expect("update selection");
 
-    // Category headers have a different height from the unvisited item estimates.
+    // Expanded rows have a different height from the unvisited item estimates.
     window
         .update(&mut cx, |view, _, cx| {
-            let mut next = view.state.clone();
-            for category in [Category::Logs, Category::Installers] {
-                let mut item = next.items[0].clone();
-                item.id = format!("{category:?}");
-                item.category = category;
-                next.items.push(item);
-            }
-            view.set_state(next, cx);
+            let last = view.rows.len() - 1;
+            let ContentRow::Item(indices) = &view.rows[last].kind else {
+                panic!("expected last project")
+            };
+            let id = view.state.items[indices[0]].id.clone();
+            view.toggle_item(&id, last, cx);
         })
-        .expect("append mixed-height categories");
+        .expect("expand the last project");
     cx.simulate_window_resize(window.into(), gpui::size(px(740.), px(420.)));
     draw(&mut cx, window);
     draw(&mut cx, window);
@@ -644,7 +935,7 @@ fn large_list_only_builds_the_viewport_and_preserves_its_anchor() {
             .expect("End must reach the last row after resizing");
         assert!(
             bounds.bottom() <= view.list.viewport_bounds().bottom() + px(1.),
-            "End must fully reveal a final category header"
+            "End must fully reveal the last expanded project"
         );
         assert!(view.rendered_rows.len() < 64);
     });

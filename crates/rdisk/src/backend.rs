@@ -1,7 +1,7 @@
 //! Application-owned local/SSH sessions and the presentation snapshot shared by commands.
 
 use rdisk_agent::Session;
-use rdisk_model::{Machine, Request, Response, ScanEvent, ScanMode, Selection};
+use rdisk_model::{Machine, MapEvent, Request, Response, ScanEvent, ScanMode, Selection};
 use rdisk_remote::{Agents, Remote, Target};
 use rdisk_scan::Cancellation;
 use rdisk_ui::{Host, Phase, State};
@@ -50,7 +50,7 @@ pub(crate) struct Backend {
     connections: Mutex<BTreeMap<String, Connection>>,
     state: Mutex<State>,
     cancellation: Mutex<Cancellation>,
-    remote_interrupt: Mutex<Option<rdisk_remote::Interrupt>>,
+    remote_interrupt: Mutex<Option<(rdisk_remote::Interrupt, bool)>>,
     notify: async_channel::Sender<()>,
     scan_notify: async_channel::Sender<()>,
     home: PathBuf,
@@ -177,7 +177,7 @@ impl Backend {
         let scanning = self
             .state
             .lock()
-            .is_ok_and(|state| state.phase == Phase::Scanning);
+            .is_ok_and(|state| state.phase == Phase::Scanning || state.map_running);
         if scanning {
             self.cancel();
         }
@@ -188,7 +188,8 @@ impl Backend {
             token.cancel();
         }
         if let Ok(handle) = self.remote_interrupt.lock()
-            && let Some(handle) = handle.as_ref()
+            && let Some((handle, cooperative)) = handle.as_ref()
+            && (!cooperative || handle.request_cancel().is_err())
         {
             handle.cancel();
         }
@@ -217,14 +218,20 @@ impl Backend {
             s.root = PathBuf::new();
             s.disk_name = host.clone();
             s.undo_available = undo_available;
+            s.scan_path = None;
+            s.scan_finished_at = None;
             s.items.clear();
             s.selection = Selection::default();
             s.plan = None;
             s.report = None;
-            s.message = "Connected. Choose a disk in the sidebar.".into();
+            s.message = "Connected. Choose a disk on Home.".into();
             s.phase = Phase::Idle;
             s.scan_mode = ScanMode::Deep;
             s.warnings.clear();
+            s.map = None;
+            s.map_running = false;
+            s.map_error = None;
+            s.map_warnings.clear();
             s.needs_disk_access = false;
             true
         });
@@ -321,11 +328,18 @@ impl Backend {
             Connection::Remote(remote) => remote.undo_available(),
         };
         self.update(|s| {
+            if s.host != host || s.root != root {
+                s.map = None;
+                s.map_error = None;
+                s.map_warnings.clear();
+            }
             s.host = host;
             s.root = root;
             s.disk_name = name;
             s.phase = phase;
             s.scan_mode = mode;
+            s.scan_path = None;
+            s.scan_finished_at = None;
             s.items.clear();
             s.selection = Selection::default();
             s.plan = None;
@@ -341,11 +355,26 @@ impl Backend {
     }
 
     pub(crate) fn request(&self, host: &str, request: Request) -> io::Result<Vec<Response>> {
+        self.request_excluding(host, request, &[])
+    }
+
+    pub(crate) fn plan_excluding(&self, host: &str, excluded: &[String]) -> io::Result<()> {
+        self.request_excluding(host, Request::Plan, excluded)
+            .map(|_| ())
+    }
+
+    fn request_excluding(
+        &self,
+        host: &str,
+        request: Request,
+        excluded: &[String],
+    ) -> io::Result<Vec<Response>> {
         if matches!(request, Request::Cancel) {
             self.cancel();
             return Ok(vec![Response::Ready]);
         }
         let token = Cancellation::default();
+        let mapping = matches!(request, Request::Map { .. });
         let mut connections = if matches!(request, Request::Refresh) {
             self.connections.try_lock().map_err(|_| {
                 io::Error::new(
@@ -366,9 +395,22 @@ impl Backend {
             if matches!(request, Request::Refresh)
                 && (state.phase != Phase::Ready
                     || state.host != host
-                    || state.scan_mode == ScanMode::Quick)
+                    || state.map_running
+                    || state.scan_mode == ScanMode::Quick
+                    || state.plan.is_some())
             {
                 return Ok(Vec::new());
+            }
+            if let Request::Map { root } = &request
+                && (state.busy()
+                    || state.host != host
+                    || state.root != *root
+                    || state.plan.is_some()
+                    || root.as_os_str().is_empty())
+            {
+                return Err(io::Error::other(
+                    "the selected disk is unavailable for mapping",
+                ));
             }
             if state.phase == Phase::Idle
                 && matches!(
@@ -379,30 +421,125 @@ impl Backend {
                 return Err(io::Error::other("scan the selected disk before cleaning"));
             }
         }
-        let previous = matches!(request, Request::Refresh).then(|| self.snapshot());
+        let connection = connections
+            .get_mut(host)
+            .ok_or_else(|| io::Error::other("unknown host"))?;
+        if !excluded.is_empty() {
+            let ids: Vec<_> = {
+                let state = self
+                    .state
+                    .lock()
+                    .map_err(|_| io::Error::other("presentation state poisoned"))?;
+                excluded
+                    .iter()
+                    .filter(|id| state.selection.0.contains(*id))
+                    .cloned()
+                    .collect()
+            };
+            if !ids.is_empty() {
+                self.request_on(
+                    connection,
+                    host,
+                    Request::Selection { ids, on: false },
+                    &token,
+                )?;
+            }
+        }
         if matches!(
             request,
-            Request::Scan { .. } | Request::QuickScan { .. } | Request::Refresh
+            Request::Scan { .. }
+                | Request::QuickScan { .. }
+                | Request::Refresh
+                | Request::Map { .. }
         ) {
             *self
                 .cancellation
                 .lock()
                 .map_err(|_| io::Error::other("cancellation state poisoned"))? = token.clone();
         }
-        let connection = connections
-            .get_mut(host)
-            .ok_or_else(|| io::Error::other("unknown host"))?;
+        if mapping {
+            self.update(|state| {
+                state.map_running = true;
+                state.map_percent = 0;
+                state.map_warnings.clear();
+                state.map_error = None;
+                true
+            });
+        }
+        let result = self.request_on(connection, host, request, &token);
+        if mapping {
+            self.update(|state| {
+                state.map_running = false;
+                if let Err(error) = &result {
+                    state.map_error = Some(error.to_string());
+                }
+                true
+            });
+        }
+        result
+    }
+
+    fn request_on(
+        &self,
+        connection: &mut Connection,
+        host: &str,
+        request: Request,
+        token: &Cancellation,
+    ) -> io::Result<Vec<Response>> {
+        let mapping = matches!(request, Request::Map { .. });
+        let previous = matches!(request, Request::Refresh).then(|| self.snapshot());
         let responses = Mutex::new(Vec::new());
         let emit = |response: Response| {
+            if let Response::Map(event) = response {
+                self.update(|state| {
+                    if state.host != host || !state.map_running {
+                        return false;
+                    }
+                    match event {
+                        MapEvent::Snapshot(snapshot) => {
+                            if !snapshot.cached {
+                                state.map_percent = snapshot
+                                    .measured
+                                    .0
+                                    .saturating_mul(100)
+                                    .checked_div(snapshot.used.0)
+                                    .unwrap_or(0)
+                                    .min(100);
+                            }
+                            if snapshot.cached
+                                || snapshot.complete
+                                || state
+                                    .map
+                                    .as_ref()
+                                    .is_none_or(|map| !map.cached && !map.complete)
+                            {
+                                state.map = Some(Arc::new(snapshot));
+                            }
+                        }
+                        MapEvent::Warning(warning) => {
+                            if state.map_warnings.len() >= 100
+                                || state.map_warnings.contains(&warning)
+                            {
+                                return false;
+                            }
+                            state.map_warnings.push(warning);
+                        }
+                        MapEvent::Cancelled => {}
+                    }
+                    true
+                });
+                return;
+            }
             if previous.is_some() && matches!(response, Response::Scan(ScanEvent::Started { .. })) {
                 self.update(|state| {
                     state.phase = Phase::Scanning;
+                    state.scan_path = None;
                     state.plan = None;
                     state.warnings.clear();
                     state.message = "Updating scan…".into();
                     true
                 });
-            } else {
+            } else if !mapping || !matches!(response, Response::Error(_)) {
                 self.apply(host, &response);
             }
             if let (Some(previous), Response::Results(items)) = (&previous, &response) {
@@ -421,33 +558,46 @@ impl Backend {
             }
         };
         match connection {
-            Connection::Local(session) => session.handle(request.clone(), &token, emit),
+            Connection::Local(session) => session.handle(request.clone(), token, emit),
             Connection::Remote(remote) => {
-                *self
-                    .remote_interrupt
-                    .lock()
-                    .map_err(|_| io::Error::other("remote interrupt state poisoned"))? =
-                    Some(remote.interrupt_handle());
-                remote.send(&request)?;
-                loop {
-                    if token.is_cancelled() {
-                        remote.cancel();
-                        return Err(io::Error::new(
-                            io::ErrorKind::Interrupted,
-                            "remote operation cancelled; reconnect to continue",
-                        ));
+                // Send the map request before publishing its out-of-band Cancel handle.
+                {
+                    let mut slot = self
+                        .remote_interrupt
+                        .lock()
+                        .map_err(|_| io::Error::other("remote interrupt state poisoned"))?;
+                    remote.send(&request)?;
+                    let handle = remote.interrupt_handle();
+                    if token.is_cancelled() && mapping {
+                        handle.request_cancel()?;
                     }
-                    let response = remote.receive()?;
-                    let done = matches!(response, Response::Ready | Response::Error(_));
-                    emit(response);
-                    if done {
-                        break;
-                    }
+                    *slot = Some((handle, mapping));
                 }
+                let result = (|| -> io::Result<()> {
+                    loop {
+                        if token.is_cancelled() && !mapping {
+                            remote.cancel();
+                            return Err(io::Error::new(
+                                io::ErrorKind::Interrupted,
+                                "remote operation cancelled; reconnect to continue",
+                            ));
+                        }
+                        let response = remote.receive()?;
+                        let done = matches!(response, Response::Ready | Response::Error(_));
+                        emit(response);
+                        if done {
+                            return Ok(());
+                        }
+                    }
+                })();
                 *self
                     .remote_interrupt
                     .lock()
                     .map_err(|_| io::Error::other("remote interrupt state poisoned"))? = None;
+                if result.is_err() {
+                    remote.cancel();
+                }
+                result?;
             }
         }
         let undo_available = match connection {
@@ -528,14 +678,19 @@ impl Backend {
                 ScanEvent::Started { .. } => {
                     let changed = !s.items.is_empty()
                         || !s.selection.0.is_empty()
+                        || s.scan_path.is_some()
                         || s.phase != Phase::Scanning;
+                    s.scan_path = None;
                     s.items.clear();
                     s.selection = Selection::default();
                     s.phase = Phase::Scanning;
                     changed
                 }
                 ScanEvent::Found(item) | ScanEvent::Sized(item) => {
-                    let mut changed = false;
+                    let mut changed = s.scan_path.as_ref() != Some(&item.path);
+                    if changed {
+                        s.scan_path = Some(item.path.clone());
+                    }
                     if let Some(existing) = s.items.iter_mut().find(|i| i.id == item.id) {
                         if existing != item {
                             *existing = item.clone();
@@ -574,6 +729,7 @@ impl Backend {
                     );
                     let changed = s.phase != Phase::Ready || s.message != message;
                     s.phase = Phase::Ready;
+                    s.scan_finished_at = Some(std::time::SystemTime::now());
                     s.message = message;
                     changed
                 }
@@ -596,14 +752,24 @@ impl Backend {
                 changed
             }
             Response::Clean(report) if s.host == host => {
-                let message = if report.restored {
-                    "Undo complete. Rescan to refresh."
-                } else {
-                    "Cleanup complete"
+                let trash_denied = cfg!(target_os = "macos")
+                    && host == "local"
+                    && report.skipped.iter().any(|item| {
+                        item.reason
+                            .trim_start_matches("Undo: ")
+                            .starts_with(rdisk_clean::MACOS_TRASH_ACCESS_DENIED)
+                    });
+                let all_skipped = report.completed.is_empty() && !report.skipped.is_empty();
+                let message = match (report.restored, all_skipped) {
+                    (true, true) => "Undo skipped",
+                    (true, false) => "Undo complete. Rescan to refresh.",
+                    (false, true) => "Cleanup skipped",
+                    (false, false) => "Cleanup complete",
                 };
                 let changed = s.report.as_ref() != Some(report)
                     || s.phase != Phase::Cleaned
                     || s.undo_available != report.undo_available
+                    || (trash_denied && !s.needs_disk_access)
                     || s.cleaning.is_some()
                     || s.plan.is_some()
                     || s.message != message
@@ -615,6 +781,7 @@ impl Backend {
                     return false;
                 }
                 s.undo_available = report.undo_available;
+                s.needs_disk_access |= trash_denied;
                 s.cleaning = None;
                 s.report = Some(report.clone());
                 s.plan = None;

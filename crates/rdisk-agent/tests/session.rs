@@ -213,6 +213,10 @@ fn plan_tokens_are_required_and_selection_changes_invalidate_them() {
 
 #[test]
 fn wire_roundtrips_and_rejects_unrecognized_clean_arguments() {
+    let legacy: rdisk_model::CleanPlan =
+        serde_json::from_str(r#"{"id":"old","root":"/fixture","items":[],"bytes":0}"#)
+            .expect("legacy plan");
+    assert!(legacy.skipped.is_empty());
     let request = Request::Clean {
         plan_id: "issued-token".into(),
     };
@@ -293,4 +297,60 @@ fn idle_refresh_preserves_selection_and_emits_no_redundant_results() {
         plan.iter()
             .any(|response| matches!(response, Response::Plan(plan) if plan.items.is_empty()))
     );
+}
+
+#[test]
+fn map_round_trips_without_replacing_cleanup_session_state() {
+    use rdisk_model::{MapEvent, MapSnapshot, PROTOCOL_VERSION};
+
+    let fixture = tempfile::tempdir().expect("fixture");
+    let root = fixture.path().join("home");
+    fs::create_dir_all(root.join(".npm/_cacache")).expect("cleanup fixture");
+    fs::write(root.join(".npm/_cacache/file"), [1; 8192]).expect("allocated file");
+    let mut session = rdisk_agent::Session::new(
+        root.clone(),
+        fixture.path().join("state"),
+        fixture.path().join("trash"),
+    )
+    .expect("session");
+    let initial = call(
+        &mut session,
+        Request::QuickScan {
+            root: root.clone(),
+            stale_days: 30,
+        },
+    );
+    let cleanup = initial
+        .iter()
+        .find_map(|response| match response {
+            Response::Results(items) => Some(items),
+            _ => None,
+        })
+        .expect("cleanup results");
+    assert!(!cleanup.is_empty());
+    let request = Request::Map { root: root.clone() };
+    let json = serde_json::to_string(&request).expect("map request JSON");
+    let request = serde_json::from_str(&json).expect("decode map request");
+    assert!(matches!(&request, Request::Map {root: path} if path == &root));
+    let replies = call(&mut session, request);
+    let map: &MapSnapshot = replies
+        .iter()
+        .find_map(|response| match response {
+            Response::Map(MapEvent::Snapshot(map)) if map.complete => Some(map),
+            _ => None,
+        })
+        .expect("completed map");
+    assert_eq!(map.tree.files, 1);
+    let json = serde_json::to_string(&Response::Map(MapEvent::Snapshot(map.clone())))
+        .expect("snapshot JSON");
+    assert!(matches!(
+        serde_json::from_str::<Response>(&json).expect("decode map snapshot"),
+        Response::Map(MapEvent::Snapshot(received)) if received == *map
+    ));
+    assert!(matches!(replies.last(), Some(Response::Ready)));
+    assert!(matches!(
+        call(&mut session, Request::Results).as_slice(),
+        [Response::Results(items), Response::Ready] if items == cleanup
+    ));
+    assert_eq!(PROTOCOL_VERSION, 5);
 }

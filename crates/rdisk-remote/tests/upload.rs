@@ -37,6 +37,13 @@ fn upload_uses_the_matching_binary_and_negotiates_before_requests() {
     let ssh = bin.join("ssh");
     fs::write(&ssh,"#!/bin/sh\nfor arg do command=$arg; done\nexport HOME=\"$RDISK_SSH_FIXTURE_HOME\"\nexec /bin/sh -c \"$command\"\n").expect("SSH fixture");
     fs::set_permissions(&ssh, fs::Permissions::from_mode(0o700)).expect("SSH executable");
+    let stale = tree.path().join(".local/share/rdisk/bin/rdisk-agent");
+    fs::create_dir_all(stale.parent().expect("agent directory")).expect("stale agent directory");
+    fs::write(&stale, format!(
+        "#!/bin/sh\nread request\nprintf '%s\\n' '{{\"response\":\"hello\",\"data\":{{\"protocol\":4,\"version\":\"{}\"}}}}'\n",
+        env!("CARGO_PKG_VERSION"),
+    )).expect("old agent fixture");
+    fs::set_permissions(&stale, fs::Permissions::from_mode(0o700)).expect("old agent executable");
     let hello = serde_json::to_string(&Response::Hello {
         protocol: rdisk_model::PROTOCOL_VERSION,
         version: env!("CARGO_PKG_VERSION").into(),
@@ -64,9 +71,8 @@ fn upload_uses_the_matching_binary_and_negotiates_before_requests() {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    assert!(
-        tree.path()
-            .join(".local/share/rdisk/bin/rdisk-agent")
-            .exists()
+    assert_eq!(
+        fs::read(stale).expect("upgraded agent"),
+        fs::read(agent).expect("local agent")
     );
 }

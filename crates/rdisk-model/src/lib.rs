@@ -394,6 +394,65 @@ pub enum ScanEvent {
     Cancelled,
 }
 
+/// One entry in the bounded disk map.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct MapNode {
+    /// A basename, or the label of an aggregate bucket.
+    pub name: String,
+    /// Entry type and navigation semantics.
+    pub kind: MapKind,
+    /// Allocated bytes, including descendants.
+    pub bytes: Bytes,
+    /// Number of distinct regular files measured here.
+    pub files: u64,
+    /// Latest modification time in Unix seconds.
+    pub modified: i64,
+    /// Largest children in descending size order, followed by an optional bucket.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub children: Vec<MapNode>,
+}
+
+/// Type of a disk map entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MapKind {
+    /// A real directory.
+    Directory,
+    /// A regular file.
+    File,
+    /// Omitted immediate entries.
+    More(u64),
+}
+
+/// A display snapshot and its measurement progress.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct MapSnapshot {
+    /// Physical, canonical root on the measured device.
+    pub root: PathBuf,
+    /// Largest entries measured so far.
+    pub tree: MapNode,
+    /// Bytes measured, including reused observations.
+    pub measured: Bytes,
+    /// Capacity minus available bytes at admission.
+    pub used: Bytes,
+    /// Whether the traversal reached the end.
+    pub complete: bool,
+    /// Whether the tree was loaded before checking for changes.
+    pub cached: bool,
+}
+
+/// Live updates for an explicitly requested map.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "event", content = "data", rename_all = "snake_case")]
+pub enum MapEvent {
+    /// The latest bounded tree.
+    Snapshot(MapSnapshot),
+    /// A directory or entry could not be inspected.
+    Warning(Skipped),
+    /// Cooperative cancellation completed.
+    Cancelled,
+}
+
 /// Versioned newline-delimited request protocol; one request per JSON line.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(
@@ -421,6 +480,11 @@ pub enum Request {
         /// Project inactivity threshold.
         stale_days: u32,
     },
+    /// Measure allocated space on one filesystem.
+    Map {
+        /// Directory or mounted volume to map.
+        root: PathBuf,
+    },
     /// Refresh the current scan only when native changes or reconciliation require it.
     Refresh,
     /// Retrieve current scan results.
@@ -441,7 +505,9 @@ pub enum Request {
     },
     /// Restore the last journalled Trash entries.
     Undo,
-    /// Cancel current scanning.
+    /// Signal the active scan or map out of band on a streaming transport.
+    ///
+    /// The interrupted operation sends its own terminal response.
     Cancel,
 }
 
@@ -461,6 +527,15 @@ pub enum Response {
     },
     /// Scan update.
     Scan(ScanEvent),
+    /// Disk map update.
+    Map(MapEvent),
+    /// A fragment of a map snapshot exceeding the transport frame limit.
+    MapFragment {
+        /// UTF-8 fragment of one serialized map update.
+        text: String,
+        /// Whether the fragment completes the update.
+        last: bool,
+    },
     /// Volume inventory.
     Volumes(Vec<Volume>),
     /// Current complete items.
@@ -481,7 +556,7 @@ pub enum Response {
 }
 
 /// Current wire protocol revision. Incompatible peers must refuse operations.
-pub const PROTOCOL_VERSION: u32 = 4;
+pub const PROTOCOL_VERSION: u32 = 5;
 
 /// Scope of an explicitly requested scan.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

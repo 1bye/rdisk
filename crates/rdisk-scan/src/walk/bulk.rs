@@ -50,7 +50,16 @@ fn open_directory(path: &Path) -> io::Result<File> {
 }
 
 pub(crate) fn is_apfs(path: &Path) -> bool {
-    open_directory(path).is_ok_and(|dir| apfs(&dir).unwrap_or(false))
+    let Ok(path) = CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    let mut filesystem = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: the NUL-terminated path and writable statfs buffer outlive the call.
+    if unsafe { libc::statfs(path.as_ptr(), filesystem.as_mut_ptr()) } != 0 {
+        return false;
+    }
+    // SAFETY: successful statfs initializes the filesystem record.
+    apfs_type(&unsafe { filesystem.assume_init() })
 }
 
 fn apfs(dir: &File) -> io::Result<bool> {
@@ -61,9 +70,13 @@ fn apfs(dir: &File) -> io::Result<bool> {
     }
     // SAFETY: a successful fstatfs initialized the output.
     let filesystem = unsafe { filesystem.assume_init() };
-    Ok(filesystem
+    Ok(apfs_type(&filesystem))
+}
+
+fn apfs_type(filesystem: &libc::statfs) -> bool {
+    filesystem
         .f_fstypename
-        .starts_with(&b"apfs\0".map(|byte| byte as libc::c_char)))
+        .starts_with(&b"apfs\0".map(|byte| byte as libc::c_char))
 }
 
 pub(super) fn measure(
@@ -236,6 +249,83 @@ pub(crate) fn discover(
         },
     )?;
     Ok(entries)
+}
+
+pub(crate) fn map_entries(
+    path: &Path,
+    device: u64,
+    cancel: &Cancellation,
+    mut accept: impl FnMut(crate::map::Entry) -> io::Result<()>,
+) -> io::Result<()> {
+    use crate::map::{Entry, Stamp};
+    use rdisk_model::MapKind;
+
+    const MAP: u32 =
+        COMMON | libc::ATTR_CMN_MODTIME | libc::ATTR_CMN_CHGTIME | libc::ATTR_CMN_FLAGS;
+    let dir = open_directory(path)?;
+    if dir.metadata()?.dev() != device {
+        return Ok(());
+    }
+    records(
+        &dir,
+        cancel,
+        MAP,
+        libc::ATTR_DIR_MOUNTSTATUS | libc::ATTR_DIR_ALLOCSIZE,
+        FILE,
+        |record| {
+            let same_device = u64::from(integer(record, 32)?) == device;
+            if !same_device {
+                return Ok(());
+            }
+            let attributes = integer(record, 4)?;
+            if attributes != MAP {
+                return Err(invalid());
+            }
+            let inode = u64::from_ne_bytes(field(record, 76)?);
+            let kind = integer(record, 36)?;
+            let (kind, bytes, links) = match kind {
+                REGULAR if integer(record, 16)? == FILE => (
+                    MapKind::File,
+                    u64::try_from(i64::from_ne_bytes(field(record, 88)?)).map_err(|_| invalid())?,
+                    u64::from(integer(record, 84)?),
+                ),
+                DIRECTORY => {
+                    if integer(record, 72)? & SF_FIRMLINK != 0 {
+                        return Ok(());
+                    }
+                    let returned = integer(record, 12)?;
+                    let mount_status = returned & libc::ATTR_DIR_MOUNTSTATUS != 0;
+                    if mount_status && integer(record, 84)? & libc::DIR_MNTSTATUS_MNTPOINT != 0 {
+                        return Ok(());
+                    }
+                    let bytes = if returned & libc::ATTR_DIR_ALLOCSIZE != 0 {
+                        let offset = if mount_status { 88 } else { 84 };
+                        u64::try_from(i64::from_ne_bytes(field(record, offset)?))
+                            .map_err(|_| invalid())?
+                    } else {
+                        0
+                    };
+                    (MapKind::Directory, bytes, 0)
+                }
+                REGULAR => return Err(invalid()),
+                _ => return Ok(()),
+            };
+            accept(Entry {
+                name: OsStr::from_bytes(entry_name(record)?.to_bytes()).to_owned(),
+                device,
+                kind,
+                bytes,
+                links,
+                stamp: Stamp {
+                    inode,
+                    modified: i64::from_ne_bytes(field(record, 40)?),
+                    modified_ns: i64::from_ne_bytes(field(record, 48)?),
+                    changed: i64::from_ne_bytes(field(record, 56)?),
+                    changed_ns: i64::from_ne_bytes(field(record, 64)?),
+                },
+            })
+        },
+    )
 }
 
 fn visit(

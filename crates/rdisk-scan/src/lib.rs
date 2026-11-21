@@ -2,11 +2,13 @@
 
 mod index;
 pub mod managed;
+pub(crate) mod map;
 mod probe;
 mod profile;
 mod quick;
 mod walk;
 pub use index::Scanner;
+pub use map::map;
 pub use probe::command_output;
 pub use walk::{identity, measure, project_activity};
 
@@ -162,6 +164,17 @@ pub fn quick_scan(
         started,
         Some(started + quick::PASS),
     )
+}
+
+fn worker_pool(workers: Option<usize>) -> io::Result<rayon::ThreadPool> {
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(
+            workers.unwrap_or_else(|| {
+                std::thread::available_parallelism().map_or(2, |n| n.get().min(8))
+            }),
+        )
+        .build()
+        .map_err(io::Error::other)
 }
 
 fn scan_with(
@@ -360,13 +373,7 @@ fn scan_with(
         quick.push(item);
     }
 
-    let pool =
-        rayon::ThreadPoolBuilder::new()
-            .num_threads(options.workers.unwrap_or_else(|| {
-                std::thread::available_parallelism().map_or(2, |n| n.get().min(8))
-            }))
-            .build()
-            .map_err(io::Error::other)?;
+    let pool = worker_pool(options.workers)?;
     let filesystem_done = AtomicBool::new(false);
     let scan_filesystem = || {
         let _span = profile.span(21, &options.root);

@@ -46,6 +46,16 @@ impl Root {
             self.backend.update(|s| s.plan.take().is_some());
             return;
         }
+        if matches!(intent, Intent::AllowDiskAccess) {
+            cx.background_executor()
+                .spawn(async {
+                    if let Err(error) = open_disk_access() {
+                        rake::warn!(%error, "could not open Full Disk Access settings");
+                    }
+                })
+                .detach();
+            return;
+        }
         if self.backend.snapshot().busy()
             || self.work.as_ref().is_some_and(|work| work.is_running(cx))
         {
@@ -65,7 +75,9 @@ impl Root {
         self.work = Some(self.runtime.action(cx, async move {
             executor
                 .spawn(async move {
-                    let host = backend.snapshot().host;
+                    let state = backend.snapshot();
+                    let host = &state.host;
+                    let mapping = matches!(intent, Intent::Map);
                     let result = match intent {
                         Intent::OpenDisk { host, root, name } => {
                             backend.open_disk(host, root, name)
@@ -76,20 +88,59 @@ impl Root {
                             name,
                             mode,
                         } => backend.scan(host, root, name, mode),
+                        Intent::Map => backend
+                            .request(
+                                host,
+                                Request::Map {
+                                    root: state.root.clone(),
+                                },
+                            )
+                            .map(|_| ()),
+                        Intent::RevealMap(path) => {
+                            if host == "local"
+                                && state.map.as_ref().is_some_and(|map| {
+                                    path.starts_with(&map.root)
+                                        && path
+                                            .components()
+                                            .all(|part| part != std::path::Component::ParentDir)
+                                })
+                            {
+                                reveal_in_finder(&path)
+                            } else {
+                                Ok(())
+                            }
+                        }
                         Intent::Select { ids, on } => backend
-                            .request(&host, Request::Selection { ids, on })
+                            .request(host, Request::Selection { ids, on })
                             .map(|_| ()),
-                        Intent::Plan => backend.request(&host, Request::Plan).map(|_| ()),
+                        Intent::Plan { excluded } => backend.plan_excluding(host, &excluded),
+                        Intent::Reveal(id) => {
+                            if host == "local"
+                                && let Some(item) = state.items.iter().find(|item| item.id == id)
+                            {
+                                reveal_in_finder(&item.path)
+                            } else {
+                                Ok(())
+                            }
+                        }
                         Intent::Clean(plan_id) => backend
-                            .request(&host, Request::Clean { plan_id })
+                            .request(host, Request::Clean { plan_id })
                             .map(|_| ()),
-                        Intent::Undo => backend.request(&host, Request::Undo).map(|_| ()),
+                        Intent::Undo => backend.request(host, Request::Undo).map(|_| ()),
                         Intent::Connect(host) => backend.connect(host),
-                        Intent::AllowDiskAccess => open_disk_access(),
-                        Intent::Cancel | Intent::DismissPlan | Intent::LoadIcons(_) => Ok(()),
+                        Intent::Cancel
+                        | Intent::DismissPlan
+                        | Intent::LoadIcons(_)
+                        | Intent::AllowDiskAccess => Ok(()),
                     };
                     if let Err(error) = &result {
                         backend.update(|s| {
+                            if mapping {
+                                let message = Some(error.to_string());
+                                let changed = s.map_error != message;
+                                s.map_error = message;
+                                return changed;
+                            }
                             let changed =
                                 s.phase != Phase::Failed || s.message != error.to_string();
                             s.phase = Phase::Failed;
@@ -107,6 +158,24 @@ impl Root {
 impl Render for Root {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         gpui::div().size_full().child(self.view.clone())
+    }
+}
+
+fn reveal_in_finder(path: &std::path::Path) -> io::Result<()> {
+    if !cfg!(target_os = "macos") || !path.is_absolute() {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Finder is unavailable",
+        ));
+    }
+    let status = std::process::Command::new("/usr/bin/open")
+        .arg("-R")
+        .arg(path)
+        .status()?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(io::Error::other("Cannot reveal the item in Finder"))
     }
 }
 
@@ -148,7 +217,7 @@ fn app() -> Result<App, Box<dyn std::error::Error>> {
         .window_options(WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::new(
                 point(px(100.), px(100.)),
-                size(px(860.), px(560.)),
+                size(px(960.), px(620.)),
             ))),
             window_min_size: Some(size(px(740.), px(420.))),
             titlebar: Some(TitlebarOptions {

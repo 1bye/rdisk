@@ -24,7 +24,7 @@ rebuilt with `./scripts/build-agents.sh` before packaging.
 
 ## Cleaning
 
-Choose a disk and press **Scan** for quick results, or **Deep Scan** for the full inventory. Expand a category to change its selection. **Clean** first shows an exact plan. **Confirm Clean** executes that plan once. Changes to selection or a new scan invalidate it.
+Choose a disk and press **Scan** for quick results, or **Deep Scan** for the full inventory. Expand a category to change its selection. **Clean** shows which items can be cleaned and lists each skipped path with its reason. **Confirm Clean** executes the eligible part of the plan once. Paths blocked during execution appear in the cleanup report. Changes to selection or a new scan invalidate the plan.
 
 - Safe caches start selected. Project output starts selected only after 30 days without source/commit activity. Build-folder timestamps do not establish staleness.
 - Review items—including transcripts, models, archives, backups, downloads, and editor workspace history—always start unselected.
@@ -60,7 +60,7 @@ Rake exposes argument/result JSON Schemas for:
 | `scan.start` | `{volume: absolute_path, mode?: "quick" or "deep"}` | Live scan results, deep by default |
 | `scan.results` | `{}` | Current items |
 | `selection.set` | `{ids: [...], on: boolean}` | Accepted selection |
-| `clean.plan` | `{}` | Exact paths/actions/bytes and a single-use ID |
+| `clean.plan` | `{}` | Eligible paths, actions, bytes, skipped paths, and a single-use ID |
 | `clean.run` | `{plan_id: issued_id}` | Completed/skipped paths and Undo availability |
 | `clean.undo` | `{}` | Restored paths and conflicts |
 
@@ -80,7 +80,10 @@ Use **Add disk or SSH host** to open the connection dialog, enter an SSH alias o
 
 A matching preinstalled agent is used first. With the approved upload policy, a missing/outdated agent is uploaded atomically to `~/.local/share/rdisk/bin/rdisk-agent`. OS/architecture detection selects the binary; unsupported targets fail with a build instruction. Remote scans and cleans use the same selection, exact-plan review, and confirmation UI. Cancel terminates SSH; reconnect to continue.
 
-Quick Scan uses protocol 4. Rebuild the bundled agents before packaging a desktop build with this feature.
+Map uses protocol 5. Rebuild the bundled agents before packaging a desktop build.
+Open a disk, select **Map**, then choose **Map this disk**. The first map measures
+allocated space on one filesystem. **Refresh** shows the last saved tree while it
+checks for changes.
 
 Build upload binaries:
 

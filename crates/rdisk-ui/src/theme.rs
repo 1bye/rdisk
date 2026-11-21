@@ -1,141 +1,92 @@
-//! Layout A palette; views consume these tokens rather than literal colors.
+//! Layout B palette; views consume these tokens rather than literal colors.
 
 use rake::gpui::{self, Rgba};
-use rdisk_model::{Category, Tier, VolumeKind};
 
-/// Light-theme surfaces, semantic inks, and badges installed by the application.
+/// Dark surfaces and semantic inks installed by the application.
 #[derive(Clone, Copy, rake::Theme)]
 pub struct Theme {
     /// Window surface and inverse ink.
     pub surface: Rgba,
-    /// Machine navigation surface.
-    pub sidebar: Rgba,
-    /// Expanded rows.
+    /// Grouped controls and inset surfaces.
+    pub panel: Rgba,
+    /// Expanded rows and sheets.
     pub inset: Rgba,
     /// Primary ink.
     pub ink: Rgba,
-    /// Secondary ink and disconnected status.
+    /// Secondary text in capacity labels and item sizes.
+    pub secondary: Rgba,
+    /// Tertiary ink and metadata.
     pub muted: Rgba,
-    /// Category disclosure arrows.
-    pub disclosure: Rgba,
-    /// Sidebar border.
-    pub border: Rgba,
-    /// Category separators.
+    /// Dim outlines and empty selection controls.
+    pub faint: Rgba,
+    /// Row separators.
     pub divider: Rgba,
-    /// Selected disk outline.
-    pub card_border: Rgba,
-    /// Unchecked control outline.
+    /// Outlined controls and sheet edges.
     pub control_border: Rgba,
-    /// Primary action and SSD medium.
+    /// Primary action fill.
     pub accent: Rgba,
     /// Keyboard focus outline.
     pub focus: Rgba,
-    /// Stop-scanning action.
-    pub danger: Rgba,
     /// Protected-folder notice surface.
     pub notice_surface: Rgba,
-    /// Protected-folder Settings button outline.
-    pub notice_border: Rgba,
     /// Protected-folder notice text and icon.
     pub notice_ink: Rgba,
-    /// Inset folder chips and empty usage tracks.
+    /// Quiet control surface and icon tiles.
+    pub fill: Rgba,
+    /// Active controls and empty usage tracks.
     pub chip: Rgba,
-    /// Secondary text in capacity labels, legends and item sizes.
-    pub secondary: Rgba,
-    /// Empty disk usage track.
-    pub track: Rgba,
-    /// Dashed add-disk outline.
-    pub dashed: Rgba,
-    /// HDD and unknown medium.
-    pub hdd: Rgba,
-    /// Connected status and actual freed space.
+    /// Actually freed space.
     pub success: Rgba,
-    /// Safe, Rebuild, Review inks.
-    pub tiers: [Rgba; 3],
-    /// Fixed category palette, in domain order.
-    pub categories: [Rgba; 7],
-    /// RS, JS, SW, PY, GIT badge backgrounds.
-    pub badges: [Rgba; 5],
-    /// Sheet backdrop and card shadow.
+    /// Recoverable space in Trash.
+    pub trash: Rgba,
+    /// Shades for occupied space outside the cleanup inventory.
+    pub other: [Rgba; 4],
+    /// Free space in the full-width matrix.
+    pub free: Rgba,
+    /// Free space in miniature Home strips.
+    pub mini_free: Rgba,
+    /// Unmeasured space while scanning.
+    pub unmeasured: Rgba,
+    /// Neutral disk map tiles.
+    pub map_shades: [Rgba; 4],
+    /// Fill for selected cleanup items in the map.
+    pub map_selected: Rgba,
+    /// Fill for found cleanup items in the map.
+    pub map_found: Rgba,
+    /// Sheet backdrop.
     pub scrim: Rgba,
 }
 
 rake::theme!(Theme);
 
-impl Theme {
-    pub(crate) fn category(&self, category: Category) -> Rgba {
-        self.categories[Category::ALL
-            .iter()
-            .position(|c| *c == category)
-            .unwrap_or(0)]
-    }
-
-    pub(crate) fn tier(&self, tier: Tier) -> Rgba {
-        self.tiers[match tier {
-            Tier::Safe => 0,
-            Tier::Rebuild => 1,
-            Tier::Review => 2,
-        }]
-    }
-
-    pub(crate) fn medium(&self, kind: VolumeKind) -> Rgba {
-        if kind == VolumeKind::Ssd {
-            self.accent
-        } else {
-            self.hdd
-        }
-    }
-
-    pub(crate) fn badge(&self, language: &str) -> Rgba {
-        self.badges[match language {
-            "JS" => 1,
-            "SW" => 2,
-            "PY" => 3,
-            "GIT" => 4,
-            _ => 0,
-        }]
-    }
-}
-
 impl Default for Theme {
     fn default() -> Self {
         Self {
-            surface: gpui::rgb(0xFFFFFF),
-            sidebar: gpui::rgb(0xF6F6F8),
-            inset: gpui::rgb(0xFBFBFC),
-            ink: gpui::rgb(0x17181C),
-            muted: gpui::rgb(0x7A7E88),
-            disclosure: gpui::rgb(0x8B8F99),
-            border: gpui::rgb(0xECECEF),
-            divider: gpui::rgb(0xF0F0F2),
-            card_border: gpui::rgb(0xE2E2E7),
-            control_border: gpui::rgb(0xC4C6CD),
-            accent: gpui::rgb(0x6D4ED8),
-            focus: gpui::rgb(0xBCA9FF),
-            danger: gpui::rgb(0xDC2626),
-            notice_surface: gpui::rgb(0xFFF8E7),
-            notice_border: gpui::rgb(0xE8C888),
-            notice_ink: gpui::rgb(0x7A4B0C),
-            chip: gpui::rgb(0xF2F2F5),
-            secondary: gpui::rgb(0x4A4D57),
-            track: gpui::rgb(0xE6E6EA),
-            dashed: gpui::rgb(0xD4D5DB),
-            hdd: gpui::rgb(0x6B6F7A),
-            success: gpui::rgb(0x12B886),
-            tiers: [
-                gpui::rgb(0x0B7A59),
-                gpui::rgb(0xB4410B),
-                gpui::rgb(0x5B3FD6),
-            ],
-            categories: Category::ALL.map(|c| gpui::rgb(c.color())),
-            badges: [
-                gpui::rgb(0xC2410C),
-                gpui::rgb(0x9A6B00),
-                gpui::rgb(0xE8590C),
-                gpui::rgb(0x3B82F6),
-                gpui::rgb(0x5B3FD6),
-            ],
-            scrim: gpui::rgba(0x17181C38),
+            surface: gpui::rgb(0x0C0C0E),
+            panel: gpui::rgb(0x111114),
+            inset: gpui::rgb(0x18181C),
+            ink: gpui::rgb(0xECECEF),
+            secondary: gpui::rgb(0xB3B3BA),
+            muted: gpui::rgb(0x74747D),
+            faint: gpui::rgb(0x3B3B42),
+            divider: gpui::rgb(0x1F1F24),
+            control_border: gpui::rgb(0x2C2C32),
+            accent: gpui::rgb(0xECECEF),
+            focus: gpui::rgb(0xECECEF),
+            notice_surface: gpui::rgb(0x2A2112),
+            notice_ink: gpui::rgb(0xE8B04B),
+            fill: gpui::rgb(0x1A1A1F),
+            chip: gpui::rgb(0x26262C),
+            success: gpui::rgb(0x5BD69A),
+            trash: gpui::rgb(0x2F5C45),
+            other: [0x2B2B31, 0x303037, 0x27272D, 0x35353C].map(gpui::rgb),
+            free: gpui::rgb(0x151519),
+            mini_free: gpui::rgb(0x202025),
+            unmeasured: gpui::rgb(0x1D1D22),
+            map_shades: [0x17171B, 0x1A1A1F, 0x151519, 0x1C1C21].map(gpui::rgb),
+            map_selected: gpui::rgb(0xD8D8DD),
+            map_found: gpui::rgb(0x24242A),
+            scrim: gpui::rgba(0x00000099),
         }
     }
 }

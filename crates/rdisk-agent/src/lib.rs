@@ -150,6 +150,13 @@ impl Session {
                 }
                 emit(Response::Results(self.items.clone()));
             }
+            Request::Map { root } => {
+                let options = Options {
+                    root,
+                    ..self.options.clone()
+                };
+                rdisk_scan::map(&options, cancellation, |event| emit(Response::Map(event)))?;
+            }
             Request::Refresh => {
                 if !self.scanner.needs_refresh() {
                     return Ok(());

@@ -103,7 +103,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     let request = serde_json::from_str::<Request>(&line).map_err(|e| e.to_string());
                     let token = if matches!(
                         request,
-                        Ok(Request::Scan { .. } | Request::QuickScan { .. } | Request::Refresh)
+                        Ok(Request::Scan { .. }
+                            | Request::QuickScan { .. }
+                            | Request::Refresh
+                            | Request::Map { .. })
                     ) {
                         let token = Cancellation::default();
                         if let Ok(mut current) = reader_current.lock() {
@@ -116,10 +119,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                             .map(|token| token.clone())
                             .unwrap_or_default()
                     };
-                    if matches!(request, Ok(Request::Cancel))
-                        && let Ok(token) = reader_current.lock()
-                    {
+                    if matches!(request, Ok(Request::Cancel)) {
+                        // Cancellation is out of band. The active request sends the terminator.
                         token.cancel();
+                        continue;
                     }
                     if sender
                         .send(request.map(|request| (request, token)))
@@ -145,8 +148,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let mut output = output
                 .lock()
                 .map_err(|_| io::Error::other("stdout poisoned"))?;
-            serde_json::to_writer(&mut *output, &response)?;
-            output.write_all(b"\n")?;
+            write_response(&mut *output, &response)?;
             output.flush()
         })();
         if let Err(error) = result
@@ -172,4 +174,32 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     reader.join().map_err(|_| "stdin reader panicked")?;
     Ok(())
+}
+
+fn write_response(output: &mut impl Write, response: &Response) -> io::Result<()> {
+    const CHUNK: usize = 1024 * 1024;
+    if matches!(response, Response::Map(rdisk_model::MapEvent::Snapshot(_))) {
+        let json = serde_json::to_string(response)?;
+        if json.len() > 8 * CHUNK {
+            let mut remaining = json.as_str();
+            while !remaining.is_empty() {
+                let end = remaining.floor_char_boundary(CHUNK.min(remaining.len()));
+                let (part, rest) = remaining.split_at(end);
+                serde_json::to_writer(
+                    &mut *output,
+                    &Response::MapFragment {
+                        text: part.to_owned(),
+                        last: rest.is_empty(),
+                    },
+                )?;
+                output.write_all(b"\n")?;
+                remaining = rest;
+            }
+            return Ok(());
+        }
+        output.write_all(json.as_bytes())?;
+    } else {
+        serde_json::to_writer(&mut *output, response)?;
+    }
+    output.write_all(b"\n")
 }

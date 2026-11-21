@@ -9,11 +9,13 @@ use std::{
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ContentRow {
     PreviousUndo,
-    Permission,
-    Category(rdisk_model::Category),
     Item(Vec<usize>),
     Empty,
     Skipped(usize),
+    Freed,
+    Trashed,
+    Completed,
+    CompletedPath(usize),
 }
 
 impl ContentRow {
@@ -35,29 +37,17 @@ impl ContentRow {
     pub fn key(&self, state: &crate::State) -> String {
         match self {
             Self::Item(indices) => format!("item-{}", state.items[indices[0]].id),
-            Self::Skipped(index) => format!(
-                "skipped-{}",
-                state.report.as_ref().expect("report row").skipped[*index]
-                    .path
-                    .display()
-            ),
             other => format!("{other:?}"),
         }
     }
 }
 
 pub(crate) fn same_row_membership(previous: &crate::State, next: &crate::State) -> bool {
-    previous.needs_disk_access == next.needs_disk_access
-        && (previous.items.is_empty() && previous.phase != crate::Phase::Idle)
-            == (next.items.is_empty() && next.phase != crate::Phase::Idle)
+    previous.phase == next.phase
+        && (previous.items.is_empty() == next.items.is_empty())
         && (previous.undo_available && previous.report.is_none())
             == (next.undo_available && next.report.is_none())
-        && previous
-            .report
-            .iter()
-            .flat_map(|r| &r.skipped)
-            .map(|s| &s.path)
-            .eq(next.report.iter().flat_map(|r| &r.skipped).map(|s| &s.path))
+        && (next.phase != crate::Phase::Cleaned || previous.report == next.report)
         && previous.items.len() == next.items.len()
         && previous.items.iter().zip(&next.items).all(|(a, b)| {
             a.id == b.id && a.rule == b.rule && a.path == b.path && a.category == b.category
@@ -65,52 +55,119 @@ pub(crate) fn same_row_membership(previous: &crate::State, next: &crate::State) 
 }
 
 /// Rebuilt on snapshots/expansion, never while the list is merely scrolling.
+#[cfg(test)]
 pub(crate) fn content_rows(
     state: &crate::State,
-    expanded: &BTreeSet<rdisk_model::Category>,
+    category: rdisk_model::Category,
+    excluded: Option<&BTreeSet<String>>,
+    completed_open: bool,
 ) -> Vec<ContentRow> {
+    filtered_content_rows(state, category, excluded, completed_open, None)
+}
+
+pub(crate) fn filtered_content_rows(
+    state: &crate::State,
+    category: rdisk_model::Category,
+    excluded: Option<&BTreeSet<String>>,
+    completed_open: bool,
+    filter: Option<&BTreeSet<String>>,
+) -> Vec<ContentRow> {
+    if state.phase == crate::Phase::Cleaned && filter.is_none() {
+        let Some(report) = &state.report else {
+            return Vec::new();
+        };
+        let mut rows: Vec<_> = (0..report.skipped.len()).map(ContentRow::Skipped).collect();
+        if !report.restored {
+            if report.freed.0 > 0 {
+                rows.push(ContentRow::Freed);
+            }
+            if report.trashed.0 > 0 {
+                rows.push(ContentRow::Trashed);
+            }
+        }
+        if !report.completed.is_empty() {
+            rows.push(ContentRow::Completed);
+            if completed_open {
+                rows.extend((0..report.completed.len()).map(ContentRow::CompletedPath));
+            }
+        }
+        return rows;
+    }
     let mut rows = Vec::new();
     if state.undo_available && state.report.is_none() {
         rows.push(ContentRow::PreviousUndo);
-    }
-    if state.needs_disk_access {
-        rows.push(ContentRow::Permission);
     }
     let positions: BTreeMap<_, _> = state
         .items
         .iter()
         .enumerate()
+        .filter(|(_, item)| {
+            filter.map_or(item.category == category, |ids| ids.contains(&item.id))
+                && !excluded.is_some_and(|ids| ids.contains(&item.id))
+        })
         .map(|(index, item)| (item.id.as_str(), index))
         .collect();
-    for category in rdisk_model::Category::ALL {
-        let items: Vec<_> = state
-            .items
-            .iter()
-            .filter(|item| item.category == category)
-            .collect();
-        if items.is_empty() && !state.items.is_empty() {
-            continue;
-        }
-        rows.push(ContentRow::Category(category));
-        if expanded.contains(&category) {
-            rows.extend(project_rows(&items).into_iter().map(|group| {
-                ContentRow::Item(
-                    group
-                        .items
-                        .iter()
-                        .map(|item| positions[item.id.as_str()])
-                        .collect(),
-                )
-            }));
-        }
-    }
-    if state.items.is_empty() && state.phase != crate::Phase::Idle {
+    let items: Vec<_> = positions
+        .values()
+        .map(|index| &state.items[*index])
+        .collect();
+    rows.extend(project_rows(&items).into_iter().map(|group| {
+        ContentRow::Item(
+            group
+                .items
+                .iter()
+                .map(|item| positions[item.id.as_str()])
+                .collect(),
+        )
+    }));
+    if items.is_empty() {
         rows.push(ContentRow::Empty);
     }
-    if let Some(report) = &state.report {
-        rows.extend((0..report.skipped.len()).map(ContentRow::Skipped));
-    }
     rows
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct CategoryTotal {
+    pub bytes: u64,
+    pub selected_bytes: u64,
+    pub found_bytes: u64,
+    pub eligible: usize,
+    pub selected: usize,
+}
+
+pub(crate) fn category_totals(
+    state: &crate::State,
+    excluded: Option<&BTreeSet<String>>,
+) -> [CategoryTotal; 7] {
+    use rdisk_model::Category;
+    let mut totals = [CategoryTotal::default(); 7];
+    for item in &state.items {
+        if !excluded.is_some_and(|ids| ids.contains(&item.id)) {
+            let index = Category::ALL
+                .iter()
+                .position(|category| *category == item.category)
+                .expect("all categories are accounted for");
+            let total = &mut totals[index];
+            total.bytes = total.bytes.saturating_add(item.bytes.0);
+            if item.cleanable() {
+                total.eligible += 1;
+                total.found_bytes = total.found_bytes.saturating_add(item.bytes.0);
+                if state.selection.0.contains(&item.id) {
+                    total.selected += 1;
+                    total.selected_bytes = total.selected_bytes.saturating_add(item.bytes.0);
+                }
+            }
+        }
+    }
+    totals
+}
+
+pub(crate) fn review_groups(plan: &rdisk_model::CleanPlan) -> [ItemRow<'_>; 2] {
+    let (trash, tools) = plan
+        .items
+        .iter()
+        .partition(|item| matches!(item.action, rdisk_model::CleanAction::Trash));
+    [ItemRow { items: trash }, ItemRow { items: tools }]
 }
 
 pub(crate) struct ItemRow<'a> {
@@ -168,30 +225,16 @@ pub(crate) fn project_rows<'a>(items: &[&'a Item]) -> Vec<ItemRow<'a>> {
     rows
 }
 
-pub(crate) fn age_note(item: &Item, now: u64) -> String {
-    if item.rule == "worktree" {
-        return "Merged".into();
-    }
-    let Some(activity) = item.activity else {
-        return if item.stale {
-            "Stale · age unknown"
-        } else {
-            "Age unknown"
-        }
-        .into();
-    };
+pub(crate) fn age(activity: u64, now: u64) -> String {
     let days = now.saturating_sub(activity) / 86_400;
-    if !item.stale && days == 0 {
-        return "Active today".into();
-    }
-    let age = if days >= 365 {
-        format!("{} y", days / 365)
+    let (count, unit) = if days >= 365 {
+        (days / 365, "year")
     } else if days >= 30 {
-        format!("{} mo", days / 30)
+        (days / 30, "month")
     } else {
-        format!("{days} d")
+        (days, "day")
     };
-    format!("{} {age}", if item.stale { "Stale" } else { "Active" })
+    format!("{count} {unit}{}", if count == 1 { "" } else { "s" })
 }
 
 /// Design labels use GB for the summary and TB for large volume capacities.
@@ -207,51 +250,6 @@ pub(crate) fn space_label(bytes: Bytes) -> String {
     } else {
         bytes.to_string()
     }
-}
-
-/// Rounded visual cells; exact byte values remain in the item and tooltip.
-pub(crate) fn cell_count(bytes: u64, unit: u64) -> u64 {
-    bytes
-        .saturating_add(unit / 2)
-        .checked_div(unit)
-        .unwrap_or(0)
-        .max(1)
-}
-
-/// Integer GB per cell; category rounding must fit alongside the inter-category gaps.
-pub(crate) fn cell_scale(totals: &[u64], width: f32) -> u64 {
-    let groups = totals.iter().filter(|n| **n > 0).count();
-    if groups == 0 {
-        return 1;
-    }
-    let capacity = (((width - 4. * groups.saturating_sub(1) as f32 + 2.) / 7.)
-        .floor()
-        .max(groups as f32)) as u64;
-    let fits = |gb: u64| {
-        totals
-            .iter()
-            .filter(|n| **n > 0)
-            .map(|n| cell_count(*n, gb.saturating_mul(1_000_000_000)))
-            .sum::<u64>()
-            <= capacity
-    };
-    let mut low = 1;
-    let mut high = totals
-        .iter()
-        .copied()
-        .max()
-        .unwrap_or(1)
-        .div_ceil(1_000_000_000)
-        .max(1);
-    while low < high {
-        let middle = low + (high - low) / 2;
-        if fits(middle) {
-            high = middle;
-        } else {
-            low = middle + 1;
-        }
-    }
-    low
 }
 
 #[cfg(test)]
@@ -298,53 +296,30 @@ mod tests {
             row.items.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(),
             vec![a.id.as_str(), b.id.as_str()]
         );
-        assert_eq!(age_note(&a, 400 * 86_400), "Stale 1 y");
-        let mut active = a.clone();
-        active.stale = false;
-        active.activity = Some(400 * 86_400);
-        assert_eq!(age_note(&active, 400 * 86_400), "Active today");
+        assert_eq!(age(0, 400 * 86_400), "1 year");
     }
 
     #[test]
-    fn reference_summary_keeps_one_gb_cells_and_readable_sizes() {
-        let totals = [
-            31_400_000_000,
-            22_200_000_000,
-            11_600_000_000,
-            7_480_000_000,
-            3_530_000_000,
-            1_250_000_000,
-            420_000_000,
-        ];
-        assert_eq!(cell_scale(&totals, 612.), 1);
-        assert_eq!(
-            totals
-                .iter()
-                .map(|n| cell_count(*n, 1_000_000_000))
-                .sum::<u64>(),
-            78
-        );
+    fn cleanup_rows_omit_empty_totals() {
+        let state = crate::State {
+            phase: crate::Phase::Cleaned,
+            report: Some(rdisk_model::CleanReport {
+                trashed: Bytes(100),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let rows = content_rows(&state, Category::Developer, None, false);
+        assert_eq!(rows, vec![ContentRow::Trashed]);
+    }
+
+    #[test]
+    fn reference_summary_keeps_readable_sizes() {
         assert_eq!(space_label(Bytes(1_250_000_000)), "1.3 GB");
         assert_eq!(space_label(Bytes(800_000_000)), "0.80 GB");
         assert_eq!(space_label(Bytes(420_000_000)), "0.42 GB");
         assert_eq!(space_label(Bytes(2_000_000_000_000)), "2 TB");
         assert_eq!(space_label(Bytes(1_100_000_000_000)), "1.1 TB");
         assert_eq!(space_label(Bytes(1024)), "1.0 KB");
-    }
-
-    #[test]
-    fn cells_fit_narrow_and_large_volumes_without_losing_categories() {
-        let totals = [1_000_000_000_000, 90_000_000_000, 1, 40_000_000_000];
-        for width in [300., 612., 1000.] {
-            let scale = cell_scale(&totals, width);
-            let count: u64 = totals
-                .iter()
-                .map(|n| cell_count(*n, scale * 1_000_000_000))
-                .sum();
-            assert!(count as f32 * 7. + 10. <= width, "{count} cells at {width}");
-            assert!(scale > 1);
-        }
-        assert_eq!(cell_scale(&[1_000_000_000, 1], 612.), 1);
-        assert_eq!(cell_scale(&[], 612.), 1);
     }
 }

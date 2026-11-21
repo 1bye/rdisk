@@ -5505,6 +5505,8 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "notify",
+ "objc2-core-foundation",
+ "objc2-core-services",
  "rayon",
  "rdisk-model",
  "rdisk-rules",

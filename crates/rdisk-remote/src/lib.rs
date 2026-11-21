@@ -59,22 +59,42 @@ pub struct Agents {
 #[derive(Debug)]
 pub struct Remote {
     child: Arc<Mutex<Child>>,
-    input: ChildStdin,
+    input: Arc<Mutex<ChildStdin>>,
     output: BufReader<ChildStdout>,
     undo_available: bool,
 }
 
 /// Interrupt handle usable while another worker is blocked reading SSH output.
 #[derive(Clone, Debug)]
-pub struct Interrupt(Arc<Mutex<Child>>);
+pub struct Interrupt {
+    child: Arc<Mutex<Child>>,
+    input: Arc<Mutex<ChildStdin>>,
+}
 
 impl Interrupt {
+    /// Asks the agent to stop its active scan while keeping the connection available.
+    ///
+    /// # Errors
+    /// Returns a pipe or serialization error.
+    pub fn request_cancel(&self) -> io::Result<()> {
+        send(&self.input, &Request::Cancel)
+    }
+
     /// Stops SSH immediately; the owning transport reaps the child.
     pub fn cancel(&self) {
-        if let Ok(mut child) = self.0.lock() {
+        if let Ok(mut child) = self.child.lock() {
             let _ = child.kill();
         }
     }
+}
+
+fn send(input: &Mutex<ChildStdin>, request: &Request) -> io::Result<()> {
+    let mut input = input
+        .lock()
+        .map_err(|_| io::Error::other("agent input poisoned"))?;
+    serde_json::to_writer(&mut *input, request)?;
+    input.write_all(b"\n")?;
+    input.flush()
 }
 
 fn ssh(host: &str) -> io::Result<Command> {
@@ -180,7 +200,7 @@ impl Remote {
         );
         let mut remote = Self {
             child: Arc::new(Mutex::new(child)),
-            input,
+            input: Arc::new(Mutex::new(input)),
             output,
             undo_available: false,
         };
@@ -207,9 +227,7 @@ impl Remote {
     /// # Errors
     /// Returns serialization, SSH pipe, or flush errors.
     pub fn send(&mut self, request: &Request) -> io::Result<()> {
-        serde_json::to_writer(&mut self.input, request)?;
-        self.input.write_all(b"\n")?;
-        self.input.flush()
+        send(&self.input, request)
     }
 
     /// Reads a bounded response frame from the agent.
@@ -217,7 +235,28 @@ impl Remote {
     /// # Errors
     /// Returns EOF, oversized frame, transport, malformed protocol, or a 30-second frame timeout.
     pub fn receive(&mut self) -> io::Result<Response> {
-        let response = self.receive_with_timeout(Duration::from_secs(30))?;
+        let timeout = Duration::from_secs(30);
+        let mut response = self.receive_with_timeout(timeout)?;
+        if matches!(response, Response::MapFragment { .. }) {
+            let mut json = String::new();
+            loop {
+                let Response::MapFragment { text, last } = response else {
+                    return Err(io::Error::other("incomplete remote map snapshot"));
+                };
+                if json.len() + text.len() > 256 * 1024 * 1024 {
+                    return Err(io::Error::other("remote map snapshot exceeds 256 MiB"));
+                }
+                json.push_str(&text);
+                if last {
+                    break;
+                }
+                response = self.receive_with_timeout(timeout)?;
+            }
+            response = serde_json::from_str(&json)?;
+            if !matches!(response, Response::Map(rdisk_model::MapEvent::Snapshot(_))) {
+                return Err(io::Error::other("invalid remote map snapshot"));
+            }
+        }
         match &response {
             Response::Hello { undo_available, .. } => self.undo_available = *undo_available,
             Response::Clean(report) => self.undo_available = report.undo_available,
@@ -277,7 +316,10 @@ impl Remote {
 
     /// Returns an interrupt handle independent of the protocol stream borrow.
     pub fn interrupt_handle(&self) -> Interrupt {
-        Interrupt(Arc::clone(&self.child))
+        Interrupt {
+            child: Arc::clone(&self.child),
+            input: Arc::clone(&self.input),
+        }
     }
 }
 
