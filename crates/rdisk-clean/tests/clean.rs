@@ -182,6 +182,47 @@ fn dry_run_is_exact_and_trash_moves_can_be_undone_after_restart() {
 }
 
 #[test]
+fn undo_recovers_a_partial_trash_batch_after_restart() {
+    let (tree, options, _, mut cleaner) = fixture();
+    let second_cache = options.home.join("Library/Caches/second");
+    fs::create_dir_all(&second_cache).expect("second cache");
+    fs::write(second_cache.join("data"), "second fixture").expect("cache data");
+    let items = rdisk_scan::scan(&options, &Cancellation::default(), |_| {}).expect("scan");
+    let plan = cleaner
+        .plan(&options, &items, &Selection::automatic(&items))
+        .expect("plan");
+    assert_eq!(plan.items.len(), 2);
+    let moved = &plan.items[0].path;
+    let untouched = &plan.items[1].path;
+
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        cleaner.run(&plan.id, &options, &InUse::Paths(vec![]), |path| {
+            assert_ne!(
+                path, untouched,
+                "simulate interruption after the first move"
+            );
+        })
+    }));
+    assert!(
+        result.is_err(),
+        "cleanup must be interrupted before the second move"
+    );
+    assert!(!moved.exists());
+    assert!(untouched.join("data").is_file());
+    drop(cleaner);
+
+    let mut cleaner = Cleaner::new(
+        tree.path().join("state/journal.json"),
+        tree.path().join("trash"),
+    )
+    .expect("reopen journal");
+    let undo = cleaner.undo().expect("undo partial batch");
+    assert_eq!(undo.completed.as_slice(), std::slice::from_ref(moved));
+    assert!(undo.skipped.is_empty() && !undo.undo_available);
+    assert!(moved.join("data").is_file() && untouched.join("data").is_file());
+}
+
+#[test]
 fn in_use_and_unavailable_guards_leave_files_untouched() {
     let (_tree, options, items, mut cleaner) = fixture();
     for guard in [

@@ -5,9 +5,12 @@ mod tools;
 pub use journal::{Journal, TrashEntry};
 
 use rdisk_model::{Bytes, CleanAction, CleanPlan, CleanReport, Item, Selection, Skipped};
+use rdisk_rules::{Detector, Rule};
 use rdisk_scan::{Cancellation, Options};
 use std::{
+    collections::{BTreeMap, BTreeSet},
     fs, io,
+    ops::Bound::{Excluded, Unbounded},
     path::{Path, PathBuf},
     process::Command,
 };
@@ -15,6 +18,8 @@ use uuid::Uuid;
 
 /// The status prefix for a denied macOS Trash operation.
 pub const MACOS_TRASH_ACCESS_DENIED: &str = "macOS blocked access to Trash.";
+
+const TRASH_BATCH_SIZE: usize = 32;
 
 /// A captured list of open paths, or a guard failure that must prevent cleaning.
 #[derive(Clone, Debug)]
@@ -35,7 +40,7 @@ impl InUse {
         match output {
             Ok(output) if output.status.success() => {
                 use std::os::unix::ffi::OsStringExt;
-                let paths = output
+                let unique_paths: BTreeSet<_> = output
                     .stdout
                     .split(|b| *b == 0)
                     .filter_map(|field| {
@@ -46,6 +51,9 @@ impl InUse {
                             PathBuf::from(std::ffi::OsString::from_vec(path))
                         })
                     })
+                    .collect();
+                let paths = unique_paths
+                    .into_iter()
                     .map(|path| fs::canonicalize(&path).unwrap_or(path))
                     .collect();
                 Self::Paths(paths)
@@ -55,16 +63,6 @@ impl InUse {
                 String::from_utf8_lossy(&output.stderr).trim()
             )),
             Err(error) => Self::Unavailable(format!("cannot run lsof: {error}")),
-        }
-    }
-
-    fn check(&self, path: &Path) -> io::Result<()> {
-        match self {
-            Self::Paths(paths) if paths.iter().any(|p| p.starts_with(path)) => {
-                Err(io::Error::other("skipped, in use by a running process"))
-            }
-            Self::Paths(_) => Ok(()),
-            Self::Unavailable(reason) => Err(io::Error::other(reason.clone())),
         }
     }
 }
@@ -115,10 +113,11 @@ impl Cleaner {
     ) -> io::Result<CleanPlan> {
         self.pending = None;
         let root = fs::canonicalize(&options.root)?;
+        let known_ids: BTreeSet<_> = items.iter().map(|item| item.id.as_str()).collect();
         if selection
             .0
             .iter()
-            .any(|id| !items.iter().any(|i| &i.id == id))
+            .any(|id| !known_ids.contains(id.as_str()))
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -129,22 +128,34 @@ impl Cleaner {
             .iter()
             .filter(|item| selection.0.contains(&item.id))
             .collect();
+        let mut paths = BTreeMap::<&Path, usize>::new();
+        for item in &selected {
+            *paths.entry(&item.path).or_default() += 1;
+        }
+        let options = normalized_options(options, root.clone())?;
+        let rules = rdisk_rules::catalog();
         let mut eligible = Vec::new();
         let mut skipped = Vec::new();
-        for (index, &item) in selected.iter().enumerate() {
+        for item in selected {
             let validation = (|| {
                 if self.journal.protects(&item.path) {
                     return Err(io::Error::other(
                         "path contains rdisk recovery state or Trash",
                     ));
                 }
-                validate(options, item)?;
+                validate(&options, &rules, item)?;
                 // A planned ancestor must never move a path reported as skipped.
-                if selected.iter().enumerate().any(|(other_index, other)| {
-                    other_index != index
-                        && (other.path.starts_with(&item.path)
-                            || item.path.starts_with(&other.path))
-                }) {
+                let path = item.path.as_path();
+                if paths.get(path).is_some_and(|count| *count > 1)
+                    || path
+                        .ancestors()
+                        .skip(1)
+                        .any(|ancestor| paths.contains_key(ancestor))
+                    || paths
+                        .range::<Path, _>((Excluded(path), Unbounded))
+                        .next()
+                        .is_some_and(|(next, _)| next.starts_with(path))
+                {
                     return Err(io::Error::other("overlapping clean paths"));
                 }
                 Ok(())
@@ -200,40 +211,83 @@ impl Cleaner {
         if fs::canonicalize(&options.root)? != plan.root {
             return Err(io::Error::other("scan boundary changed"));
         }
+        let options = normalized_options(options, plan.root)?;
+        let rules = rdisk_rules::catalog();
+        let open_paths: Result<BTreeSet<&Path>, &str> = match in_use {
+            InUse::Paths(paths) => Ok(paths.iter().map(PathBuf::as_path).collect()),
+            InUse::Unavailable(reason) => Err(reason),
+        };
         self.journal.prepare()?;
         let mut report = CleanReport {
             skipped: plan.skipped,
             ..CleanReport::default()
         };
-        for item in plan.items {
-            progress(&item.path);
-            let result = (|| -> io::Result<()> {
-                validate(options, &item)?;
-                in_use.check(&item.path)?;
-                match &item.action {
-                    CleanAction::Inspect => {
-                        return Err(io::Error::other("read-only inventory item"));
+        // Reserve bounded groups before any move, then revalidate each item immediately before it is used.
+        let mut discarded = false;
+        for batch in plan.items.chunks(TRASH_BATCH_SIZE) {
+            let reservations = if open_paths.is_ok() {
+                self.journal
+                    .reserve_trash(batch)
+                    .unwrap_or_else(|_| vec![None; batch.len()])
+            } else {
+                vec![None; batch.len()]
+            };
+            for (item, reservation) in batch.iter().zip(&reservations) {
+                progress(&item.path);
+                let validation = (|| -> io::Result<()> {
+                    validate(&options, &rules, item)?;
+                    if open_paths
+                        .as_ref()
+                        .map_err(|reason| io::Error::other(*reason))?
+                        .range::<Path, _>((
+                            std::ops::Bound::Included(item.path.as_path()),
+                            Unbounded,
+                        ))
+                        .next()
+                        .is_some_and(|open| open.starts_with(&item.path))
+                    {
+                        return Err(io::Error::other("skipped, in use by a running process"));
                     }
-                    CleanAction::Trash => {
-                        let bytes = self.journal.trash(&item.path, item.identity)?;
-                        report.trashed.0 = report.trashed.0.saturating_add(bytes.0);
-                    }
-                    CleanAction::Tool(tool) => {
-                        // Check the entire subtree before running the tool.
-                        rdisk_scan::measure(&item.path, &Cancellation::default())?;
-                        let freed = tools::run(tool, &item.path, options)?;
-                        report.freed.0 = report.freed.0.saturating_add(freed.0);
-                    }
+                    Ok(())
+                })();
+                if validation.is_err()
+                    && let Some(entry) = reservation
+                {
+                    discarded |= self.journal.discard_reservation(entry);
                 }
-                report.completed.push(item.path.clone());
-                Ok(())
-            })();
-            if let Err(error) = result {
-                report.skipped.push(Skipped {
-                    path: item.path,
-                    reason: error.to_string(),
+                let result = validation.and_then(|()| {
+                    match &item.action {
+                        CleanAction::Inspect => {
+                            return Err(io::Error::other("read-only inventory item"));
+                        }
+                        CleanAction::Trash => {
+                            let bytes = self.journal.trash(
+                                &item.path,
+                                item.identity,
+                                reservation.as_ref(),
+                            )?;
+                            report.trashed.0 = report.trashed.0.saturating_add(bytes.0);
+                        }
+                        CleanAction::Tool(tool) => {
+                            // Check the entire subtree before running the tool.
+                            rdisk_scan::measure(&item.path, &Cancellation::default())?;
+                            let freed = tools::run(tool, &item.path, &options)?;
+                            report.freed.0 = report.freed.0.saturating_add(freed.0);
+                        }
+                    }
+                    report.completed.push(item.path.clone());
+                    Ok(())
                 });
+                if let Err(error) = result {
+                    report.skipped.push(Skipped {
+                        path: item.path.clone(),
+                        reason: error.to_string(),
+                    });
+                }
             }
+        }
+        if discarded {
+            self.journal.save()?;
         }
         report.undo_available = self.journal.has_entries();
         Ok(report)
@@ -249,12 +303,9 @@ impl Cleaner {
     }
 }
 
-fn validate(options: &Options, item: &Item) -> io::Result<()> {
-    if !item.cleanable() {
-        return Err(io::Error::other("read-only inventory item"));
-    }
-    let normalized = Options {
-        root: fs::canonicalize(&options.root)?,
+fn normalized_options(options: &Options, root: PathBuf) -> io::Result<Options> {
+    Ok(Options {
+        root,
         home: fs::canonicalize(&options.home)?,
         cargo_target: options
             .cargo_target
@@ -265,10 +316,17 @@ fn validate(options: &Options, item: &Item) -> io::Result<()> {
             .as_ref()
             .and_then(|path| fs::canonicalize(path).ok()),
         ..options.clone()
-    };
-    let options = &normalized;
-    let root = fs::canonicalize(&options.root)?;
-    if item.path == root || !rdisk_scan::safe_ancestry(&root, &item.path) {
+    })
+}
+
+fn validate(options: &Options, rules: &[Rule], item: &Item) -> io::Result<()> {
+    if !item.cleanable() {
+        return Err(io::Error::other("read-only inventory item"));
+    }
+    if item.path == options.root
+        || fs::canonicalize(&options.root)? != options.root
+        || !rdisk_scan::safe_ancestry(&options.root, &item.path)
+    {
         return Err(io::Error::other(
             "Path is missing, inaccessible, or has unsafe ancestry. Scan again.",
         ));
@@ -278,34 +336,37 @@ fn validate(options: &Options, item: &Item) -> io::Result<()> {
         return Err(io::Error::other("Path changed since scanning. Scan again."));
     }
     let relative = item.path.strip_prefix(&options.home).ok();
-    let siblings = item
-        .path
-        .parent()
-        .map(fs::read_dir)
-        .transpose()?
-        .into_iter()
-        .flatten()
-        .filter_map(Result::ok)
-        .filter(|entry| {
-            entry.file_type().is_ok_and(|kind| {
-                kind.is_file()
-                    || (kind.is_dir()
-                        && entry.file_name().to_string_lossy().ends_with(".xcodeproj"))
-            })
-        })
-        .map(|e| e.file_name().to_string_lossy().into_owned())
-        .collect::<Vec<_>>();
-    let rule = rdisk_rules::catalog().into_iter().find(|r| {
-        r.id == item.rule
-            && (if matches!(r.detector, rdisk_rules::Detector::Project { .. }) {
-                item.path.strip_prefix(&options.root).ok()
-            } else {
-                relative
-            })
-            .is_some_and(|p| r.matches(p, &siblings, m.is_dir()))
-            && r.action == item.action
-            && r.tier == item.tier
-    });
+    let rule = rules
+        .iter()
+        .find(|rule| rule.id == item.rule && rule.action == item.action && rule.tier == item.tier);
+    let matches_rule = if let Some(rule) = rule {
+        if matches!(rule.detector, Detector::Project { .. }) {
+            let siblings = item
+                .path
+                .parent()
+                .map(fs::read_dir)
+                .transpose()?
+                .into_iter()
+                .flatten()
+                .filter_map(Result::ok)
+                .filter(|entry| {
+                    entry.file_type().is_ok_and(|kind| {
+                        kind.is_file()
+                            || (kind.is_dir()
+                                && entry.file_name().to_string_lossy().ends_with(".xcodeproj"))
+                    })
+                })
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .collect::<Vec<_>>();
+            item.path
+                .strip_prefix(&options.root)
+                .is_ok_and(|path| rule.matches(path, &siblings, m.is_dir()))
+        } else {
+            relative.is_some_and(|path| rule.matches(path, &[], m.is_dir()))
+        }
+    } else {
+        false
+    };
     let special = relative
         .and_then(rdisk_rules::transcript)
         .is_some_and(|id| {
@@ -328,7 +389,7 @@ fn validate(options: &Options, item: &Item) -> io::Result<()> {
     if managed {
         rdisk_scan::managed::validate(options, item)?;
     }
-    if rule.is_none() && !special && !managed {
+    if !matches_rule && !special && !managed {
         return Err(io::Error::other("path is no longer authorized by its rule"));
     }
     rdisk_scan::revalidate_age(options, item)?;
