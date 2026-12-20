@@ -1,0 +1,19 @@
+   Compiling rake-app v0.1.0-alpha.5 (/tmp/rdisk-scroll-sdk-check/rake-app)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 11.52s
+     Running unittests src/lib.rs (target/debug/deps/rake-a3cec5ec334d6b61)
+
+running 1 test
+
+thread 'inspection::view::virtual_lists::virtual_rows_reuse_the_same_boundary_cache_after_redraw' (17979663) panicked at rake-app/src/inspection/view/virtual_lists.rs:112:5:
+virtual rows recreated their inspection caches
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test inspection::view::virtual_lists::virtual_rows_reuse_the_same_boundary_cache_after_redraw ... FAILED
+
+failures:
+
+failures:
+    inspection::view::virtual_lists::virtual_rows_reuse_the_same_boundary_cache_after_redraw
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 170 filtered out; finished in 0.09s
+
+error: test failed, to rerun pass `-p rake-app --lib`

@@ -1,0 +1,62 @@
+   Compiling rake-app v0.1.0-alpha.5 (/tmp/rdisk-scroll-sdk-check/rake-app)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 11.88s
+     Running unittests src/lib.rs (target/debug/deps/rake-a3cec5ec334d6b61)
+
+running 54 tests
+test inspection::native_preview::tests::input_rejects_stale_windows_generations_and_invalid_coordinates ... ok
+test inspection::tests::display_names_hide_wrappers_paths_and_generic_arguments ... ok
+test inspection::recording::tests::evicted_callback_metadata_never_attaches_to_a_different_frame ... ok
+test inspection::tests::identities_expire_without_semantic_retargeting ... ok
+test inspection::budget::tests::conservative_bounds_and_exact_limit_fallback_preserve_escaped_payloads ... ok
+test inspection::recording::tests::frame_pages_are_bounded_and_report_eviction_and_lease_expiry ... ok
+test inspection::tests::picking_respects_nesting_clipping_order_and_uninstrumented_gaps ... ok
+test inspection::tests::leases_stale_generations_and_click_sequences_are_bounded ... ok
+test inspection::tests::index_revision_tracks_geometry_but_preserves_live_style_identity ... ok
+test inspection::tests::publish_benchmark ... ignored, manual benchmark: cargo test -p rake-app --no-default-features --features devtools --release --lib publish_benchmark -- --ignored --nocapture
+test inspection::tests::picking_uses_paint_order_excludes_unpainted_and_respects_visible_mask ... ok
+test inspection::tests::acknowledged_style_edits_are_visible_before_the_next_draw ... ok
+test inspection::tests::shared_details_preserve_owned_replies_and_generation_pinned_pages ... ok
+test inspection::tests::picking_excludes_hidden_branches_but_keeps_disabled_controls_inspectable ... ok
+test inspection::tests::stable_capture_refreshes_styles_and_owned_snapshots_stay_independent ... ok
+test inspection::editing::tests::rejects_invalid_disabled_values_duplicates_and_bounds ... ok
+test inspection::tests::live_accessibility_changes_invalidate_the_index_without_geometry_changes ... ok
+test inspection::tests::unchanged_paints_keep_generation_and_windows_never_share_highlights ... ok
+test inspection::tests::window_pages_pin_draws_without_expiring_control_ids_and_reject_other_windows ... ok
+test inspection::text_editing::tests::edits_validate_identity_byte_limits_and_expire_on_removal ... ok
+test inspection::text_editing::tests::empty_unicode_reset_undo_and_no_op_edits_are_distinct ... ok
+test inspection::recording::tests::recording_lease_expires_without_another_window_draw ... ok
+test inspection::view::authored::tests::authored_metadata_is_bounded_without_evaluating_or_dropping_its_boundary ... ok
+test inspection::view::authored::tests::component_properties_do_not_require_clone_debug_or_gpui_key_conversion ... ok
+test inspection::text_editing::tests::history_is_bounded_and_budget_rejections_are_atomic ... ok
+test inspection::tests::tree_pages_retain_large_indices_and_pin_capture_during_redraw ... ok
+test inspection::view::authored::tests::accessible_roles_labels_actions_focus_order_and_handler_sites_follow_real_gpui_state ... ok
+test inspection::view::authored::tests::base_button_retains_resolved_hover_styles_and_live_edits ... ok
+test inspection::view::authored::tests::automatic_boundaries_capture_styles_sources_and_rendered_text ... ok
+test inspection::view::authored::tests::views_without_an_inspection_host_do_not_sample_styles ... ok
+test inspection::view::geometry::tests::asymmetric_absolute_edges_rems_and_device_rounding ... ok
+test inspection::view::geometry::tests::hairline_borders_negative_margins_and_invalid_edges ... ok
+test inspection::view::geometry::tests::unknown_used_edges_never_duplicate_border_bounds ... ok
+test inspection::view::provenance::tests::resolves_origins_per_property_without_attributing_uninspected_ancestors ... ok
+test inspection::view::authored::tests::expression_children_display_text_or_their_element_type_without_changing_identity ... ok
+test inspection::view::cache::tests::cached_budgets_bound_geometry_changes_and_recount_changed_metadata ... ok
+test inspection::view::tests::length_resolution_preserves_literal_font_names_and_percentages ... ok
+test inspection::view::tests::captured_content_box_matches_real_gpui_child_layout ... ok
+test inspection::view::authored::tests::text_overrides_relayout_follow_keys_and_reset_to_current_application_content ... ok
+test inspection::view::authored::tests::keyed_components_and_descendants_survive_reorder_and_style_changes_but_expire_on_removal ... ok
+test inspection::view::tests::hover_highlight_uses_the_picked_elements_window_position ... ok
+test inspection::view::tests::navigation_reveals_clipped_boundaries_and_focuses_the_real_handle ... ok
+test inspection::view::tests::picker_intercepts_native_dispatch_and_releases_on_expiry_and_escape ... ok
+test inspection::view::tests::resolved_styles_follow_real_hover_and_uninstrumented_text_inheritance ... ok
+test inspection::view::tests::live_frame_recording_uses_gpui_draws_and_source_attributed_callbacks ... ok
+test inspection::view::tests::layout_overrides_drive_real_flex_grid_and_border_geometry ... ok
+test inspection::view::tests::presentation_identities_follow_keyed_items_resize_and_consecutive_lifetimes ... ok
+test inspection::view::tests::temporary_styles_change_real_layout_toggle_undo_and_expire_on_removal ... ok
+test inspection::view::authored::tests::rendered_text_covers_containers_and_inline_runs_with_stable_live_updates ... ok
+test inspection::view::virtual_lists::virtual_rows_reuse_the_same_boundary_cache_after_redraw ... ok
+test inspection::view::virtual_lists::virtual_list_rows_keep_inspection_metadata_when_laid_out_in_prepaint ... ok
+test inspection::budget::tests::bounds_never_undercount_nested_values_numeric_keys_or_utf8_escapes ... ok
+test inspection::tests::count_and_byte_limits_report_loss_and_fit_the_transport ... ok
+test inspection::tests::resolved_metadata_is_bounded_without_losing_boundaries ... ok
+
+test result: ok. 53 passed; 0 failed; 1 ignored; 0 measured; 117 filtered out; finished in 1.37s
+

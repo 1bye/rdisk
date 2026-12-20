@@ -1,7 +1,7 @@
 //! Headless protocol session shared by the agent binary and desktop command service.
 
 use rdisk_clean::{Cleaner, InUse};
-use rdisk_model::{Item, PROTOCOL_VERSION, Request, Response, Selection};
+use rdisk_model::{Item, PROTOCOL_VERSION, Request, Response, ScanEvent, Selection};
 use rdisk_scan::{Cancellation, Options};
 use std::{fs, io, path::PathBuf};
 
@@ -23,12 +23,14 @@ impl Session {
     pub fn new(home: PathBuf, state: PathBuf, trash: PathBuf) -> io::Result<Self> {
         let home = fs::canonicalize(home)?;
         let options = Options::new(home.clone(), home);
+        let mut cleaner = Cleaner::new(state.join("undo.json"), trash)?;
+        cleaner.set_plan_file(state.join("plan.json"))?;
         Ok(Self {
             options,
             items: Vec::new(),
             selection: Selection::default(),
             scanner: rdisk_scan::Scanner::default(),
-            cleaner: Cleaner::new(state.join("undo.json"), trash)?,
+            cleaner,
         })
     }
 
@@ -62,6 +64,24 @@ impl Session {
     /// Reports recoverable Trash moves before a new scan or clean operation starts.
     pub fn undo_available(&self) -> bool {
         self.cleaner.undo_available()
+    }
+
+    /// Claims the persisted plan for `plan_id` and restores the scan context needed to run it.
+    ///
+    /// # Errors
+    /// Rejects unknown, mismatched, or already-consumed plan ids.
+    pub fn adopt_plan(&mut self, plan_id: &str) -> io::Result<()> {
+        let context = self.cleaner.load_plan(plan_id)?;
+        self.options.root = context.root;
+        self.options.home = context.home;
+        self.options.stale_days = context.stale_days;
+        self.options.cargo_target = context.cargo_target;
+        self.options.temporary = context.temporary;
+        self.options.now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        Ok(())
     }
 
     /// Dispatches one request, streaming updates and ending with Ready or Error.
@@ -112,7 +132,7 @@ impl Session {
                         "stale_days must be between 1 and 36500",
                     ));
                 }
-                self.cleaner.invalidate();
+                self.cleaner.invalidate()?;
                 self.items.clear();
                 self.selection = Selection::default();
                 self.options.root = fs::canonicalize(root)?;
@@ -162,34 +182,23 @@ impl Session {
                     return Ok(());
                 }
                 let started = std::time::Instant::now();
-                let previous = self.items.clone();
-                let selection = self.selection.clone();
-                emit(Response::Scan(rdisk_model::ScanEvent::Started {
+                emit(Response::Scan(ScanEvent::Started {
                     root: self.options.root.clone(),
                 }));
-                self.dispatch(
-                    Request::Scan {
-                        root: self.options.root.clone(),
-                        stale_days: self.options.stale_days,
-                    },
-                    cancellation,
-                    &|response| {
-                        if !matches!(response, Response::Scan(_))
-                            || matches!(
-                                response,
-                                Response::Scan(rdisk_model::ScanEvent::Warning(_))
-                            )
-                        {
-                            emit(response);
-                        }
-                    },
-                )?;
-                self.selection = selection.reconciled(&previous, &self.items);
+                let items = self.scanner.scan(&self.options, cancellation, |event| {
+                    if matches!(event, ScanEvent::Warning(_)) {
+                        emit(Response::Scan(event));
+                    }
+                })?;
                 if cancellation.is_cancelled() {
-                    emit(Response::Scan(rdisk_model::ScanEvent::Cancelled));
+                    emit(Response::Scan(ScanEvent::Cancelled));
                     return Ok(());
                 }
-                emit(Response::Scan(rdisk_model::ScanEvent::Finished {
+                self.cleaner.invalidate()?;
+                self.selection = self.selection.reconciled(&self.items, &items);
+                self.items = items;
+                emit(Response::Results(self.items.clone()));
+                emit(Response::Scan(ScanEvent::Finished {
                     elapsed_ms: started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
                     items: self.items.len(),
                 }));
@@ -205,7 +214,7 @@ impl Session {
                         "unknown or read-only item identifier",
                     ));
                 }
-                self.cleaner.invalidate();
+                self.cleaner.invalidate()?;
                 for id in ids {
                     if on {
                         self.selection.0.insert(id);

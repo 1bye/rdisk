@@ -523,7 +523,7 @@ fn write_trash_info(info: &Path, source: &Path) -> io::Result<()> {
     file.sync_all()
 }
 
-fn resolve_parent(path: &Path) -> io::Result<PathBuf> {
+pub(crate) fn resolve_parent(path: &Path) -> io::Result<PathBuf> {
     if !path.is_absolute() {
         return Err(io::Error::other("absolute state and Trash paths required"));
     }

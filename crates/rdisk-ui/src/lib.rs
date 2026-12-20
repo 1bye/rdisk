@@ -4,6 +4,7 @@ mod glyph;
 mod icon_cache;
 mod matrix;
 mod modal;
+mod motion;
 mod presentation;
 mod theme;
 mod view;
@@ -57,6 +58,8 @@ pub struct State {
     pub phase: Phase,
     /// Scope of the current scan and its results.
     pub scan_mode: ScanMode,
+    /// Whether the last completed scan is being refreshed in the background.
+    pub refreshing_scan: bool,
     /// Latest allocation snapshot for the selected disk.
     pub map: Option<std::sync::Arc<MapSnapshot>>,
     /// Whether an explicit map operation is active.
@@ -75,6 +78,8 @@ pub struct State {
     pub items: Vec<Item>,
     /// Authoritative selection for this scan.
     pub selection: Selection,
+    /// Latest checkbox edit acknowledged by the application.
+    pub selection_revision: u64,
     /// Reviewable pending plan, invalidated by any selection change.
     pub plan: Option<CleanPlan>,
     /// Last cleanup report.
@@ -89,12 +94,60 @@ pub struct State {
     pub message: String,
     /// Whether to show the inline macOS Full Disk Access action.
     pub needs_disk_access: bool,
+    /// Latest SSH host connection attempt, shown in the add-host dialog.
+    pub connect: Option<Connecting>,
+    /// Hosts from the user's SSH configuration, offered in the add-host dialog.
+    pub suggested_hosts: Vec<SuggestedHost>,
+}
+
+/// A connectable host offered without typing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SuggestedHost {
+    /// Destination passed to `ssh`.
+    pub alias: String,
+    /// Secondary text such as `user@hostname`; empty when unknown.
+    pub detail: String,
+}
+
+/// An SSH host connection attempt and how far it got.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Connecting {
+    /// Destination as typed by the user.
+    pub host: String,
+    /// Current stage.
+    pub step: ConnectStep,
+    /// Agent upload size, when the host needed one.
+    pub agent_bytes: Option<u64>,
+    /// Failure that ended the attempt.
+    pub error: Option<String>,
+}
+
+/// Stages of adding an SSH host, in order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ConnectStep {
+    /// Reaching the host and starting an existing agent.
+    Connecting,
+    /// Uploading a matching rdisk agent.
+    Installing,
+    /// Asking the agent for its mounted disks.
+    Listing,
+    /// The host and its disks are available.
+    Done,
 }
 
 impl State {
     /// Busy operations disable mutations; cancellation remains available.
     pub fn busy(&self) -> bool {
-        self.map_running || matches!(self.phase, Phase::Scanning | Phase::Cleaning)
+        self.refreshing_scan
+            || self.map_running
+            || matches!(self.phase, Phase::Scanning | Phase::Cleaning)
+    }
+
+    /// Whether the displayed inventory accepts checkbox edits.
+    pub fn can_select(&self) -> bool {
+        !self.map_running
+            && matches!(self.phase, Phase::Ready | Phase::Cleaned | Phase::Failed)
+            && self.plan.is_none()
     }
 }
 
@@ -129,6 +182,12 @@ pub enum Intent {
     RevealMap(PathBuf),
     /// Set a known set of item identifiers.
     Select {
+        /// Host at the time of the click.
+        host: String,
+        /// Disk root at the time of the click.
+        root: PathBuf,
+        /// Identifies this edit in subsequent snapshots.
+        revision: u64,
         /// Item identifiers.
         ids: Vec<String>,
         /// Desired checked state.
@@ -136,6 +195,10 @@ pub enum Intent {
     },
     /// Generate the exact dry-run plan.
     Plan {
+        /// Host whose selection is being reviewed.
+        host: String,
+        /// Disk root whose selection is being reviewed.
+        root: PathBuf,
         /// Session-excluded items to deselect before requesting the plan.
         excluded: Vec<String>,
     },
@@ -151,6 +214,8 @@ pub enum Intent {
     Cancel,
     /// Connect or upload an agent, then enumerate its volumes.
     Connect(String),
+    /// Disconnect an SSH host and drop it from Home.
+    RemoveHost(String),
     /// Open the OS Full Disk Access preferences.
     AllowDiskAccess,
 }

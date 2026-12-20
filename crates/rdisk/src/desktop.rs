@@ -11,15 +11,25 @@ use rake::{
 };
 use rdisk_model::Request;
 use rdisk_ui::{DiskView, Intent, Phase};
-use std::{io, path::PathBuf, sync::Arc};
+use std::{
+    collections::{BTreeSet, VecDeque},
+    io,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
+
+type WorkQueue = Arc<Mutex<Option<VecDeque<Intent>>>>;
 
 struct Root {
     view: Entity<DiskView>,
     backend: Arc<Backend>,
     runtime: RuntimeContext,
     work: Option<AsyncAction<(), io::Error>>,
+    work_queue: Option<WorkQueue>,
+    loading_icons: BTreeSet<(String, PathBuf)>,
     _events: gpui::Task<()>,
     _refresh: gpui::Task<()>,
+    _disk_access_prompt: Option<gpui::Subscription>,
     _subscription: gpui::Subscription,
 }
 
@@ -32,10 +42,7 @@ impl Drop for Root {
 impl Root {
     fn intent(&mut self, intent: &Intent, cx: &mut Context<Self>) {
         if let Intent::LoadIcons(ids) = intent {
-            self.view.update(cx, |view, cx| {
-                crate::icons::apply(view, ids, cx);
-                cx.notify();
-            });
+            self.load_icons(ids, cx);
             return;
         }
         if matches!(intent, Intent::Cancel) {
@@ -47,18 +54,24 @@ impl Root {
             return;
         }
         if matches!(intent, Intent::AllowDiskAccess) {
-            cx.background_executor()
-                .spawn(async {
-                    if let Err(error) = open_disk_access() {
-                        rake::warn!(%error, "could not open Full Disk Access settings");
-                    }
-                })
-                .detach();
+            open_disk_access_in_background(cx.background_executor());
             return;
         }
-        if self.backend.snapshot().busy()
-            || self.work.as_ref().is_some_and(|work| work.is_running(cx))
+        let selection = matches!(intent, Intent::Select { .. });
+        let ordered = selection || matches!(intent, Intent::Plan { .. });
+        if !selection && self.backend.busy() {
+            return;
+        }
+        // Review must see every preceding checkbox edit, including edits waiting on a refresh.
+        if ordered
+            && self.work.as_ref().is_some_and(|work| work.is_running(cx))
+            && let Some(queue) = &self.work_queue
+            && let Some(pending) = queue.lock().unwrap_or_else(|err| err.into_inner()).as_mut()
         {
+            pending.push_back(intent.clone());
+            return;
+        }
+        if !ordered && self.work.as_ref().is_some_and(|work| work.is_running(cx)) {
             return;
         }
         let backend = Arc::clone(&self.backend);
@@ -72,9 +85,12 @@ impl Root {
                 changed
             });
         }
+        let queue = Arc::new(Mutex::new(Some(VecDeque::new())));
+        self.work_queue = Some(Arc::clone(&queue));
         self.work = Some(self.runtime.action(cx, async move {
-            executor
-                .spawn(async move {
+            let execute = |intent| {
+                let backend = Arc::clone(&backend);
+                executor.spawn(async move {
                     let state = backend.snapshot();
                     let host = &state.host;
                     let mapping = matches!(intent, Intent::Map);
@@ -110,10 +126,18 @@ impl Root {
                                 Ok(())
                             }
                         }
-                        Intent::Select { ids, on } => backend
-                            .request(host, Request::Selection { ids, on })
-                            .map(|_| ()),
-                        Intent::Plan { excluded } => backend.plan_excluding(host, &excluded),
+                        Intent::Select {
+                            host,
+                            root,
+                            revision,
+                            ids,
+                            on,
+                        } => backend.select_items(&host, &root, revision, ids, on),
+                        Intent::Plan {
+                            host,
+                            root,
+                            excluded,
+                        } => backend.plan_excluding(&host, &root, &excluded),
                         Intent::Reveal(id) => {
                             if host == "local"
                                 && let Some(item) = state.items.iter().find(|item| item.id == id)
@@ -128,6 +152,7 @@ impl Root {
                             .map(|_| ()),
                         Intent::Undo => backend.request(host, Request::Undo).map(|_| ()),
                         Intent::Connect(host) => backend.connect(host),
+                        Intent::RemoveHost(host) => backend.remove_host(&host),
                         Intent::Cancel
                         | Intent::DismissPlan
                         | Intent::LoadIcons(_)
@@ -150,8 +175,56 @@ impl Root {
                     }
                     result
                 })
-                .await
+            };
+            let mut intent = intent;
+            loop {
+                let result = execute(intent).await;
+                let mut queue = queue.lock().unwrap_or_else(|err| err.into_inner());
+                let Some(next) = queue.as_mut().and_then(VecDeque::pop_front) else {
+                    *queue = None;
+                    return result;
+                };
+                intent = next;
+            }
         }));
+    }
+
+    fn load_icons(&mut self, ids: &[String], cx: &mut Context<Self>) {
+        let view = self.view.read(cx);
+        let pending: Vec<_> = ids
+            .iter()
+            .filter_map(|id| view.icon_path(id).map(|path| (id.clone(), path)))
+            .filter(|entry| self.loading_icons.insert(entry.clone()))
+            .collect();
+        if pending.is_empty() {
+            return;
+        }
+
+        let icons = cx.background_executor().spawn(async move {
+            pending
+                .into_iter()
+                .map(|(id, path)| {
+                    let icon = crate::icons::load(&path);
+                    ((id, path), icon)
+                })
+                .collect::<Vec<_>>()
+        });
+        cx.spawn(async move |root, cx| {
+            let icons = icons.await;
+            root.update(cx, |root, cx| {
+                root.view.update(cx, |view, cx| {
+                    for ((id, path), icon) in icons {
+                        if view.icon_path(&id).as_ref() == Some(&path) {
+                            view.set_icon(id.clone(), icon, cx);
+                            cx.notify();
+                        }
+                        root.loading_icons.remove(&(id, path));
+                    }
+                });
+            })
+            .ok();
+        })
+        .detach();
     }
 }
 
@@ -159,6 +232,18 @@ impl Render for Root {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         gpui::div().size_full().child(self.view.clone())
     }
+}
+
+/// Reads the macOS "Reduce motion" accessibility setting once at startup.
+/// `gpui-pre` does not wire `accessibilityDisplayShouldReduceMotion` itself;
+/// the preference lives in the `com.apple.universalaccess` defaults domain.
+fn platform_reduce_motion() -> bool {
+    cfg!(target_os = "macos")
+        && std::process::Command::new("/usr/bin/defaults")
+            .args(["read", "com.apple.universalaccess", "reduceMotion"])
+            .output()
+            .map(|out| out.status.success() && out.stdout.trim_ascii() == b"1")
+            .unwrap_or(false)
 }
 
 fn reveal_in_finder(path: &std::path::Path) -> io::Result<()> {
@@ -196,9 +281,41 @@ fn open_disk_access() -> io::Result<()> {
     }
 }
 
+fn open_disk_access_in_background(executor: &gpui::BackgroundExecutor) {
+    executor
+        .spawn(async {
+            if let Err(error) = open_disk_access() {
+                rake::warn!(%error, "could not open Full Disk Access settings");
+            }
+        })
+        .detach();
+}
+
+fn prompt_for_disk_access(window: &mut Window, cx: &mut gpui::App) {
+    let answer = window.prompt(
+        gpui::PromptLevel::Info,
+        "Full Disk Access",
+        Some("Allow rdisk in System Settings so scans can include protected folders. If you’ve already granted access, choose Continue."),
+        &[
+            gpui::PromptButton::ok("Open Settings"),
+            gpui::PromptButton::cancel("Continue"),
+        ],
+        cx,
+    );
+    let executor = cx.background_executor().clone();
+    cx.spawn(async move |_| {
+        if matches!(answer.await, Ok(0)) {
+            open_disk_access_in_background(&executor);
+        }
+    })
+    .detach();
+}
+
 #[rake::app]
 fn app() -> Result<App, Box<dyn std::error::Error>> {
-    let home = std::env::var_os("RDISK_HOME")
+    let fixture_home = std::env::var_os("RDISK_HOME");
+    let prompt_for_access = cfg!(target_os = "macos") && fixture_home.is_none();
+    let home = fixture_home
         .or_else(|| std::env::var_os("HOME"))
         .map(PathBuf::from)
         .ok_or("HOME is unset")?;
@@ -227,7 +344,8 @@ fn app() -> Result<App, Box<dyn std::error::Error>> {
             }),
             ..Default::default()
         })
-        .try_root_with(move |runtime, _, cx| {
+        .try_root_with(move |runtime, window, cx| {
+            cx.set_reduce_motion(platform_reduce_motion());
             cx.text_system()
                 .add_fonts(vec![
                     std::borrow::Cow::Borrowed(include_bytes!("../../../assets/fonts/Geist.ttf")),
@@ -245,6 +363,21 @@ fn app() -> Result<App, Box<dyn std::error::Error>> {
                 .client()
                 .map_err(|error| rake::router::MountError(error.to_string()))?
                 .watch();
+            let disk_access_prompt = if !prompt_for_access {
+                None
+            } else if window.is_visible() {
+                window.defer(cx, prompt_for_disk_access);
+                None
+            } else {
+                let mut pending = true;
+                Some(
+                    window.observe_window_visibility(move |visibility, window, cx| {
+                        if visibility.is_visible() && std::mem::take(&mut pending) {
+                            window.defer(cx, prompt_for_disk_access);
+                        }
+                    }),
+                )
+            };
             Ok(cx
                 .new(|cx| {
                     let view = cx.new(|cx| DiskView::new(backend.snapshot(), cx));
@@ -277,7 +410,10 @@ fn app() -> Result<App, Box<dyn std::error::Error>> {
                                 event=next=>if event.is_err() {break;},
                             }
                             next = next_update().boxed_local().fuse();
-                            let snapshot = updates.snapshot();
+                            let backend = Arc::clone(&updates);
+                            let snapshot = update_executor
+                                .spawn(async move { backend.snapshot() })
+                                .await;
                             if weak
                                 .update(&mut context, |view, cx| {
                                     view.set_state(snapshot, cx);
@@ -297,14 +433,12 @@ fn app() -> Result<App, Box<dyn std::error::Error>> {
                             refresh_executor
                                 .timer(std::time::Duration::from_secs(2))
                                 .await;
-                            let state = refresh.snapshot();
-                            if state.phase != Phase::Ready || state.plan.is_some() {
-                                continue;
-                            }
                             let refresh = Arc::clone(&refresh);
                             refresh_executor
                                 .spawn(async move {
-                                    let _ = refresh.request(&state.host, Request::Refresh);
+                                    if let Some(host) = refresh.refresh_host() {
+                                        let _ = refresh.request(&host, Request::Refresh);
+                                    }
                                 })
                                 .await;
                         }
@@ -317,8 +451,11 @@ fn app() -> Result<App, Box<dyn std::error::Error>> {
                         backend,
                         runtime,
                         work: Some(work),
+                        work_queue: None,
+                        loading_icons: BTreeSet::new(),
                         _events: listener,
                         _refresh: refresher,
+                        _disk_access_prompt: disk_access_prompt,
                         _subscription: subscription,
                     }
                 })

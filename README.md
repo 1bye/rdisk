@@ -1,58 +1,109 @@
 # rdisk
 
-A macOS-first disk cleaner built with [Rake](../rake). It finds developer build output, package caches, app caches, logs, old agent transcripts, installers, models, and temporary files. The desktop app and headless SSH agent share the same rules, selection, and plan execution.
+**The disk-cleaning CLI for AI agents.** One command sees the whole machine — or an SSH host — and produces a reviewed cleanup plan; an agent can then execute only that plan. No arbitrary paths, Trash plus undo by default.
 
 ```sh
-cargo run --release
-./scripts/check.sh
+rdisk scan --json          # inventory: what's using space, in JSON
+rdisk plan --json          # turn the scan into an exact, reviewed plan
+rdisk clean --plan <id>    # execute only that plan — nothing else
+rdisk undo                 # put it all back
 ```
 
-Rake SDK alpha.5 and its build helper are pinned to published crates; an adjacent Rake checkout is not needed. All workspace crates require Rust 1.98 to match Rake; `rust-toolchain.toml` selects the matching compiler. macOS 13+ is the desktop target. The agent builds for macOS and statically linked Linux musl.
+rdisk finds developer build output, package caches, app caches, logs, old agent transcripts, installers, models, and temporary files. It is built with [Rake](https://github.com/rake-rs/rake) (Rust 1.98+, macOS 13+ desktop target) and ships as a desktop app, a read-only CLI, and a headless SSH agent that shares the same rules, selection, and plan execution.
 
-## Live development
-
-Install Rust Rake CLI alpha.6 (Blaze rake.3) or newer, then run:
+## Install
 
 ```sh
-RUSTUP_TOOLCHAIN=1.98.0 ~/.cargo/bin/rake dev --package rdisk --bin rdisk --live --preview
+# Homebrew (recommended)
+brew install 1bye/rdisk/rdisk
+
+# Prebuilt release binary (macOS arm64 / x86_64)
+curl -L https://github.com/1bye/rdisk/releases/latest/download/rdisk-aarch64-apple-darwin.tar.gz | tar -xz
+sudo install -m 755 rdisk/rdisk /usr/local/bin/rdisk
+
+# From source (Rust 1.98+)
+cargo install --git https://github.com/1bye/rdisk rdisk
+# or build the workspace checkout:
+cargo build --release && ./target/release/rdisk
 ```
 
-Use the Rust CLI's explicit path because macOS also ships Ruby's `rake`.
-Blaze keeps its default sandbox on. No `devtools` feature workaround or sandbox
-exception is needed. The bundle icon is tracked in the app crate; agents can be
-rebuilt with `./scripts/build-agents.sh` before packaging.
+The headless `rdisk-agent` binary used for SSH hosts is built for macOS and statically linked Linux musl and is attached to each release; `rdisk` uploads it automatically when needed.
 
-## Cleaning
+## Quickstart (30 seconds)
 
-Choose a disk and press **Scan** for quick results, or **Deep Scan** for the full inventory. Expand a category to change its selection. **Clean** shows which items can be cleaned and lists each skipped path with its reason. **Confirm Clean** executes the eligible part of the plan once. Paths blocked during execution appear in the cleanup report. Changes to selection or a new scan invalidate the plan.
+```sh
+rdisk scan --json > scan.json     # see what is using disk space
+rdisk plan --json                 # review the proposed plan (safe by default)
+rdisk clean --plan <plan-id>      # move the planned items to Trash
+rdisk undo                        # restore everything, any time
+```
+
+Safe caches start selected. Review items — transcripts, models, archives, backups, downloads — start unselected. The default action moves matched data to the OS Trash and keeps an undo journal that survives restart. Moving to Trash does **not** free disk space until it is emptied.
+
+## Use it from Claude Code / Codex / any agent
+
+rdisk is designed to be driven by an agent. The CLI speaks JSON end to end, so an agent can scan, plan, review, execute, and undo without parsing prose:
+
+```sh
+# 1. Scan — inventory of recoverable space, machine-readable
+rdisk scan --json
+
+# 2. Plan — a single-use plan ID plus the exact paths and actions
+rdisk plan --json
+
+# 3. Clean — execute only that plan; caller-supplied paths are rejected
+rdisk clean --plan <plan-id>
+
+# 4. Undo — restore every moved item, refusing to overwrite recreated output
+rdisk undo
+```
+
+Remote hosts are supported through the desktop app's **Add disk or SSH host** and the headless `rdisk-agent --serve` protocol (see [SSH hosts and uploads](#ssh-hosts-and-uploads)); an `--ssh` flag for the CLI is planned.
+
+## Safety model
+
+- **Plans, not paths.** `clean` accepts only a plan ID issued by `plan`. A client cannot supply arbitrary paths, and an old or consumed plan ID is refused.
+- **Trash by default.** The default action moves files to the OS Trash with a persistent journal; `undo` restores them and refuses to clobber recreated output.
+- **Fail closed.** Open paths are skipped; an unavailable in-use check blocks the item. Symlinks are not followed, mounted subtrees are rejected during sizing, and names outside the rules can never reach `clean`.
+- **Nothing runs undeclared.** uv/pnpm use their supported cache cleaners; git worktrees, toolchains, simulators, and Docker use their own tools. These operations cannot be undone and are labeled as such in the plan.
+- **Read-only where it matters.** Docker storage, simulator runtimes, and remote inventories are reported read-only and excluded from the cleanup total.
+
+## Benchmarks
+
+Placeholder — fill in measured numbers before launch.
+
+| Scenario | Disk | Before | After | Time |
+| --- | --- | --- | --- | --- |
+| Fresh macOS dev machine | 1 TB | _TBD_ | _TBD_ | _TBD_ |
+| Heavy agent-transcript home | 2 TB | _TBD_ | _TBD_ | _TBD_ |
+| SSH host (Linux, Docker-heavy) | 500 GB | _TBD_ | _TBD_ | _TBD_ |
+
+## Desktop app
+
+Choose a disk and press **Scan** for quick results, or **Deep Scan** for the full inventory. Expand a category to change its selection. **Clean** shows which items can be cleaned and lists each skipped path with its reason. **Confirm Clean** executes the eligible part of the plan once. Changes to selection or a new scan invalidate the plan.
 
 - Safe caches start selected. Project output starts selected only after 30 days without source/commit activity. Build-folder timestamps do not establish staleness.
 - Review items—including transcripts, models, archives, backups, downloads, and editor workspace history—always start unselected.
-- The default action moves matched data to the OS Trash. Undo survives restart and refuses to overwrite recreated output. Moving to Trash does **not** free disk space until it is emptied.
-- uv and pnpm use their supported cache cleaners. Git worktrees, unused toolchains, unavailable simulators, and Docker use their own tools. These operations cannot be undone and are identified in the plan.
-- Installed simulator devices and backing runtime images appear under Developer. Read-only entries show allocated storage and are excluded from the cleanup total.
-- Local Docker storage appears under Developer with engine-reported usage and active counts for images, containers, local volumes, and build cache. The breakdown is read-only and independent of the cleanup estimate.
-- Open paths are skipped. An unavailable in-use check fails closed. The open-file inventory is a snapshot; another process can open a file afterward. Symlinks are not followed, mounted subtrees are rejected during sizing, and names outside rules cannot be supplied to `clean.run`.
+- Startup lists disks without scanning. **Scan** checks known recoverable caches and nearby developer projects, with cooperative time and traversal limits. **Deep Scan** includes deferred large items, wider discovery, and managed tools. On the system disk it covers the home and user temporary directory. An external disk is scanned within its mount boundary.
+- On macOS, rdisk asks for Full Disk Access at each regular launch. Choose **Open Settings** to grant access or **Continue** to use the app. Scans that skip protected folders still show an inline access message.
+- Local Docker storage appears under Developer with engine-reported usage and active counts. Installed simulator devices and backing runtime images are read-only entries excluded from the cleanup total.
 - Hardlinks with references outside a match count as zero reclaimable bytes. Sizes use allocated blocks; APFS clones/compression and Docker estimates can differ from eventual reclaimed capacity.
-- Protected folders produce an inline Full Disk Access message. **Open Settings** opens System Settings; scanning the remaining folders continues.
-
-Startup lists disks without scanning. **Scan** checks known recoverable caches and nearby developer projects, with cooperative time and traversal limits. Its results contain only completed measurements and can be used for cleanup immediately. **Deep Scan** includes deferred large items, wider discovery, and managed tools. On the system disk it covers the home and user temporary directory. An external disk is scanned within its mount boundary. Live refresh follows a completed Deep Scan. Opening a disk or stopping a scan returns to idle. Cached snapshots are for display only and never authorize a clean.
 
 ## Read-only CLI
 
 Always pass a root explicitly:
 
 ```sh
-cargo run -- scan --root "$HOME" --home "$HOME"
-cargo run -- scan --root /path/to/fixture --home /path/to/fixture --stream
-cargo run -- volumes
+rdisk scan --root "$HOME" --home "$HOME"
+rdisk scan --root /path/to/fixture --home /path/to/fixture --stream
+rdisk volumes
 ```
 
 `scan` prints JSON on stdout and timing on stderr. Use `--stale-days N` for an explicit threshold. The standalone read-only CLI skips live tool probes; the desktop and default-home agent session enable them. Tests and verification use temporary fixture homes exclusively.
 
 ## Agent commands
 
-Rake exposes argument/result JSON Schemas for:
+The Rake command layer exposes argument/result JSON Schemas for:
 
 | Command | Arguments | Result |
 | --- | --- | --- |
@@ -80,11 +131,6 @@ Use **Add disk or SSH host** to open the connection dialog, enter an SSH alias o
 
 A matching preinstalled agent is used first. With the approved upload policy, a missing/outdated agent is uploaded atomically to `~/.local/share/rdisk/bin/rdisk-agent`. OS/architecture detection selects the binary; unsupported targets fail with a build instruction. Remote scans and cleans use the same selection, exact-plan review, and confirmation UI. Cancel terminates SSH; reconnect to continue.
 
-Map uses protocol 5. Rebuild the bundled agents before packaging a desktop build.
-Open a disk, select **Map**, then choose **Map this disk**. The first map measures
-allocated space on one filesystem. **Refresh** shows the last saved tree while it
-checks for changes.
-
 Build upload binaries:
 
 ```sh
@@ -93,6 +139,11 @@ Build upload binaries:
 ```
 
 Install the matching Rust target standard libraries first (`rustup target add TARGET`). Linux builds use Rust's bundled LLD and musl, with no external C toolchain. Binaries are staged under `crates/rdisk/assets/agents/` and bundled as resources. Generated binaries are ignored by Git.
+
+Map uses protocol 5. Rebuild the bundled agents before packaging a desktop build.
+Open a disk, select **Map**, then choose **Map this disk**. The first map measures
+allocated space on one filesystem. **Refresh** shows the last saved tree while it
+checks for changes.
 
 ## Packaging
 
@@ -134,6 +185,26 @@ scales displayed sizes for visual testing and never contacts a network host.
 
 Static Kubai icons are vendored from `kubai-icons-static@0.7.0` under that package's MIT license. Geist and Geist Mono are vendored under the SIL Open Font License. Licenses are beside the assets; runtime rendering makes no asset network requests.
 
+## Development
+
+```sh
+cargo run --release        # launch the desktop app
+./scripts/check.sh         # fmt, check, clippy, tests, docs
+./scripts/workflow.sh --dry-run   # preview reinstalling the recorded workflow selection
+```
+
+Rake SDK alpha.5 and its build helper are pinned to published crates; an adjacent Rake checkout is not needed. All workspace crates require Rust 1.98 to match Rake; `rust-toolchain.toml` selects the matching compiler.
+
+Live development with hot reload:
+
+```sh
+RUSTUP_TOOLCHAIN=1.98.0 ~/.cargo/bin/rake dev --package rdisk --bin rdisk --live --preview
+```
+
+Use the Rust CLI's explicit path because macOS also ships Ruby's `rake`.
+Blaze keeps its default sandbox on. No `devtools` feature workaround or sandbox
+exception is needed.
+
 ## Workflow
 
 The Rust CLI profile, rustfmt configuration, Cargo lint rules, and all 17 bundled
@@ -157,4 +228,4 @@ snapshot. The installer tracks the other 11 skills and Rust guidance in
 The full upstream maintenance commands remain available by running them inside
 `.workflow/`; commands requiring JavaScript dependencies first need `bun install
 --frozen-lockfile` there. Optional video, UI, and Dylint tools retain their own
-prerequisites. 
+prerequisites.

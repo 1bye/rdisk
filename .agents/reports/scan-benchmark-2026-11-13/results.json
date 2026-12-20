@@ -1,0 +1,1499 @@
+{
+  "date": "2026-11-13",
+  "revision": "007cc067c78bb792685960988bad3d113585a06d",
+  "scope": "Normal system-disk scan: user home and OS temporary directory; no UI",
+  "stale_days": 30,
+  "limitations": [
+    "OS page cache was not reset.",
+    "First passes use empty isolated rdisk snapshot caches.",
+    "devbox follow-up starts with metadata partly warmed by the cancelled first pass, but an empty rdisk snapshot cache.",
+    "Warnings/skips retain the current user permissions; this is not a full privileged filesystem inventory.",
+    "The direct SSH agent benchmark does not include GUI state updates."
+  ],
+  "hardware": {
+    "local": {
+      "cpu": "Apple M1 Max",
+      "logical_cpus": 10,
+      "memory_bytes": 34359738368,
+      "disk": "SSD"
+    },
+    "devbox": {
+      "cpu": "AMD Ryzen 5 3600XT",
+      "logical_cpus": 12,
+      "memory_kib": 32766196,
+      "disk": "Rotational HDD",
+      "device_model": "ST3500418AS"
+    }
+  },
+  "binary_sha256": {
+    "aarch64-apple-darwin": "93211498bf5c2daa5158ad34157d9cc3167564ec2ae2a1b59bf8a233fe2e37d8",
+    "x86_64-unknown-linux-musl": "41fbf8845f8574e4c2519c345b5393ca7016230de725e1446d64f8be265539a0"
+  },
+  "ssh": {
+    "route": "Existing Tailscale hostname for devbox; devbox.local did not resolve",
+    "first_setup": {
+      "host": "devbox",
+      "upload_s": 3.098875499999849
+    },
+    "followup_setup": {
+      "upload_s": 1.753972958002123
+    }
+  },
+  "local": {
+    "label": "local",
+    "home": "~",
+    "started_utc": "2026-11-13T14:22:38Z",
+    "runs": [
+      {
+        "run": 1,
+        "first_cached_s": null,
+        "first_found_s": 0.07463987500523217,
+        "first_sized_s": 0.6378150830059894,
+        "started_s": 0.00026545800210442394,
+        "finished_s": 114.46173487500346,
+        "ready_s": 114.48508562500501,
+        "found": 2688,
+        "sized": 2676,
+        "warnings": 223,
+        "cached_items": 0,
+        "timeline": [
+          {
+            "s": 0.0003,
+            "event": "started"
+          },
+          {
+            "s": 0.0746,
+            "event": "found"
+          },
+          {
+            "s": 0.0747,
+            "event": "found"
+          },
+          {
+            "s": 0.0747,
+            "event": "found"
+          },
+          {
+            "s": 0.0747,
+            "event": "found"
+          },
+          {
+            "s": 0.075,
+            "event": "found"
+          },
+          {
+            "s": 0.075,
+            "event": "found"
+          },
+          {
+            "s": 0.075,
+            "event": "found"
+          },
+          {
+            "s": 0.0755,
+            "event": "found"
+          },
+          {
+            "s": 0.076,
+            "event": "found"
+          },
+          {
+            "s": 0.0765,
+            "event": "found"
+          },
+          {
+            "s": 0.0765,
+            "event": "found"
+          },
+          {
+            "s": 0.0768,
+            "event": "found"
+          },
+          {
+            "s": 0.0769,
+            "event": "found"
+          },
+          {
+            "s": 0.0771,
+            "event": "found"
+          },
+          {
+            "s": 0.0776,
+            "event": "found"
+          }
+        ],
+        "buckets": {
+          "0": {
+            "found": 1076,
+            "sized": 999,
+            "warnings": 59
+          },
+          "5": {
+            "found": 129,
+            "sized": 129,
+            "warnings": 17
+          },
+          "10": {
+            "found": 155,
+            "sized": 157,
+            "warnings": 4
+          },
+          "15": {
+            "found": 128,
+            "sized": 126,
+            "warnings": 7
+          },
+          "20": {
+            "found": 117,
+            "sized": 119,
+            "warnings": 42
+          },
+          "25": {
+            "found": 110,
+            "sized": 110,
+            "warnings": 8
+          },
+          "30": {
+            "found": 23,
+            "sized": 23,
+            "warnings": 14
+          },
+          "35": {
+            "found": 1,
+            "sized": 2,
+            "warnings": 46
+          },
+          "40": {
+            "found": 37,
+            "sized": 42,
+            "warnings": 2
+          },
+          "45": {
+            "found": 31,
+            "sized": 31,
+            "warnings": 5
+          },
+          "50": {
+            "found": 46,
+            "sized": 47,
+            "warnings": 4
+          },
+          "55": {
+            "found": 10,
+            "sized": 61,
+            "warnings": 6
+          },
+          "60": {
+            "found": 81,
+            "sized": 80,
+            "warnings": 3
+          },
+          "65": {
+            "found": 94,
+            "sized": 92,
+            "warnings": 0
+          },
+          "70": {
+            "found": 89,
+            "sized": 89,
+            "warnings": 0
+          },
+          "75": {
+            "found": 87,
+            "sized": 87,
+            "warnings": 0
+          },
+          "80": {
+            "found": 29,
+            "sized": 30,
+            "warnings": 0
+          },
+          "85": {
+            "found": 108,
+            "sized": 107,
+            "warnings": 0
+          },
+          "90": {
+            "found": 98,
+            "sized": 99,
+            "warnings": 0
+          },
+          "95": {
+            "found": 117,
+            "sized": 117,
+            "warnings": 0
+          },
+          "100": {
+            "found": 99,
+            "sized": 102,
+            "warnings": 0
+          },
+          "105": {
+            "found": 0,
+            "sized": 3,
+            "warnings": 4
+          },
+          "110": {
+            "found": 23,
+            "sized": 24,
+            "warnings": 2
+          }
+        },
+        "completed": true,
+        "scanner_elapsed_ms": 114461,
+        "items": 2676,
+        "bytes": 312697298944,
+        "category_bytes": {
+          "PackageCaches": 31104856064,
+          "AppCaches": 9655414784,
+          "AgentSessions": 19998248960,
+          "Developer": 240921415680,
+          "Installers": 4449181696,
+          "Logs": 6568181760
+        },
+        "category_items": {
+          "PackageCaches": 13,
+          "AppCaches": 213,
+          "AgentSessions": 10,
+          "Developer": 1763,
+          "Installers": 653,
+          "Logs": 24
+        }
+      },
+      {
+        "run": 2,
+        "first_cached_s": 0.023422707999998238,
+        "first_found_s": 0.07165195800189395,
+        "first_sized_s": 0.818543082998076,
+        "started_s": 0.023489917002734728,
+        "finished_s": 114.71039345800091,
+        "ready_s": 114.73065920799854,
+        "found": 2688,
+        "sized": 2676,
+        "warnings": 219,
+        "cached_items": 2676,
+        "timeline": [
+          {
+            "s": 0.0234,
+            "event": "cached"
+          },
+          {
+            "s": 0.0235,
+            "event": "started"
+          },
+          {
+            "s": 0.0717,
+            "event": "found"
+          },
+          {
+            "s": 0.072,
+            "event": "found"
+          },
+          {
+            "s": 0.0724,
+            "event": "found"
+          },
+          {
+            "s": 0.0728,
+            "event": "found"
+          },
+          {
+            "s": 0.073,
+            "event": "found"
+          },
+          {
+            "s": 0.073,
+            "event": "found"
+          },
+          {
+            "s": 0.0732,
+            "event": "found"
+          },
+          {
+            "s": 0.0741,
+            "event": "found"
+          },
+          {
+            "s": 0.0756,
+            "event": "found"
+          },
+          {
+            "s": 0.0765,
+            "event": "found"
+          },
+          {
+            "s": 0.0765,
+            "event": "found"
+          },
+          {
+            "s": 0.0767,
+            "event": "found"
+          },
+          {
+            "s": 0.0774,
+            "event": "found"
+          },
+          {
+            "s": 0.0778,
+            "event": "found"
+          }
+        ],
+        "buckets": {
+          "0": {
+            "found": 1058,
+            "sized": 982,
+            "warnings": 28
+          },
+          "5": {
+            "found": 44,
+            "sized": 43,
+            "warnings": 44
+          },
+          "10": {
+            "found": 146,
+            "sized": 146,
+            "warnings": 4
+          },
+          "15": {
+            "found": 28,
+            "sized": 30,
+            "warnings": 0
+          },
+          "20": {
+            "found": 77,
+            "sized": 76,
+            "warnings": 1
+          },
+          "25": {
+            "found": 149,
+            "sized": 150,
+            "warnings": 3
+          },
+          "30": {
+            "found": 105,
+            "sized": 103,
+            "warnings": 3
+          },
+          "35": {
+            "found": 27,
+            "sized": 26,
+            "warnings": 0
+          },
+          "40": {
+            "found": 115,
+            "sized": 115,
+            "warnings": 0
+          },
+          "45": {
+            "found": 183,
+            "sized": 187,
+            "warnings": 0
+          },
+          "50": {
+            "found": 66,
+            "sized": 67,
+            "warnings": 1
+          },
+          "55": {
+            "found": 53,
+            "sized": 54,
+            "warnings": 0
+          },
+          "60": {
+            "found": 56,
+            "sized": 57,
+            "warnings": 0
+          },
+          "65": {
+            "found": 1,
+            "sized": 54,
+            "warnings": 4
+          },
+          "70": {
+            "found": 38,
+            "sized": 39,
+            "warnings": 87
+          },
+          "75": {
+            "found": 119,
+            "sized": 119,
+            "warnings": 2
+          },
+          "80": {
+            "found": 11,
+            "sized": 10,
+            "warnings": 11
+          },
+          "85": {
+            "found": 62,
+            "sized": 62,
+            "warnings": 20
+          },
+          "90": {
+            "found": 49,
+            "sized": 49,
+            "warnings": 9
+          },
+          "95": {
+            "found": 48,
+            "sized": 48,
+            "warnings": 0
+          },
+          "100": {
+            "found": 64,
+            "sized": 64,
+            "warnings": 0
+          },
+          "105": {
+            "found": 189,
+            "sized": 191,
+            "warnings": 0
+          },
+          "110": {
+            "found": 0,
+            "sized": 4,
+            "warnings": 2
+          }
+        },
+        "completed": true,
+        "scanner_elapsed_ms": 114709,
+        "items": 2676,
+        "bytes": 312698245120,
+        "category_bytes": {
+          "PackageCaches": 31104856064,
+          "AppCaches": 9655418880,
+          "AgentSessions": 19999055872,
+          "Developer": 240921415680,
+          "Installers": 4449181696,
+          "Logs": 6568316928
+        },
+        "category_items": {
+          "PackageCaches": 13,
+          "AppCaches": 213,
+          "AgentSessions": 10,
+          "Developer": 1763,
+          "Installers": 653,
+          "Logs": 24
+        }
+      }
+    ],
+    "agent": {
+      "protocol": 1,
+      "version": "0.1.0",
+      "undo_available": false
+    },
+    "handshake_s": 0.007594333001179621,
+    "root": "/",
+    "volume": {
+      "mount": "/",
+      "name": "Macintosh HD",
+      "kind": "Ssd",
+      "capacity": 994662584320,
+      "free": 18742779904,
+      "removable": false,
+      "external": false
+    },
+    "process_exit": 0
+  },
+  "devbox_first": {
+    "label": "devbox",
+    "home": "/home/bye",
+    "started_utc": "2026-11-13T14:23:12Z",
+    "runs": [
+      {
+        "run": 1,
+        "first_cached_s": null,
+        "first_found_s": 0.09659558400016977,
+        "first_sized_s": 0.19606937500066124,
+        "started_s": 0.09655595899675973,
+        "finished_s": null,
+        "ready_s": null,
+        "found": 1268,
+        "sized": 1260,
+        "warnings": 10,
+        "cached_items": 0,
+        "timeline": [
+          {
+            "s": 0.0966,
+            "event": "started"
+          },
+          {
+            "s": 0.0966,
+            "event": "found"
+          },
+          {
+            "s": 0.0966,
+            "event": "found"
+          },
+          {
+            "s": 0.0967,
+            "event": "found"
+          },
+          {
+            "s": 0.0967,
+            "event": "found"
+          },
+          {
+            "s": 0.0967,
+            "event": "found"
+          },
+          {
+            "s": 0.0967,
+            "event": "found"
+          },
+          {
+            "s": 0.0967,
+            "event": "found"
+          },
+          {
+            "s": 0.0967,
+            "event": "found"
+          },
+          {
+            "s": 0.0967,
+            "event": "found"
+          },
+          {
+            "s": 0.1231,
+            "event": "found"
+          },
+          {
+            "s": 0.1232,
+            "event": "found"
+          },
+          {
+            "s": 0.1232,
+            "event": "found"
+          },
+          {
+            "s": 0.1232,
+            "event": "found"
+          },
+          {
+            "s": 0.1232,
+            "event": "found"
+          },
+          {
+            "s": 0.1232,
+            "event": "found"
+          }
+        ],
+        "buckets": {
+          "0": {
+            "found": 63,
+            "sized": 22,
+            "warnings": 0
+          },
+          "5": {
+            "found": 7,
+            "sized": 7,
+            "warnings": 1
+          },
+          "10": {
+            "found": 16,
+            "sized": 19,
+            "warnings": 0
+          },
+          "15": {
+            "found": 77,
+            "sized": 95,
+            "warnings": 1
+          },
+          "25": {
+            "found": 32,
+            "sized": 34,
+            "warnings": 0
+          },
+          "35": {
+            "found": 40,
+            "sized": 52,
+            "warnings": 1
+          },
+          "40": {
+            "found": 27,
+            "sized": 28,
+            "warnings": 0
+          },
+          "45": {
+            "found": 5,
+            "sized": 4,
+            "warnings": 0
+          },
+          "50": {
+            "found": 3,
+            "sized": 3,
+            "warnings": 1
+          },
+          "55": {
+            "found": 8,
+            "sized": 8,
+            "warnings": 1
+          },
+          "60": {
+            "found": 23,
+            "sized": 23,
+            "warnings": 1
+          },
+          "65": {
+            "found": 1,
+            "sized": 0,
+            "warnings": 0
+          },
+          "70": {
+            "found": 3,
+            "sized": 2,
+            "warnings": 0
+          },
+          "85": {
+            "found": 0,
+            "sized": 1,
+            "warnings": 0
+          },
+          "95": {
+            "found": 1,
+            "sized": 2,
+            "warnings": 0
+          },
+          "100": {
+            "found": 1,
+            "sized": 0,
+            "warnings": 0
+          },
+          "105": {
+            "found": 0,
+            "sized": 1,
+            "warnings": 0
+          },
+          "110": {
+            "found": 0,
+            "sized": 1,
+            "warnings": 0
+          },
+          "120": {
+            "found": 7,
+            "sized": 7,
+            "warnings": 0
+          },
+          "125": {
+            "found": 9,
+            "sized": 9,
+            "warnings": 1
+          },
+          "130": {
+            "found": 2,
+            "sized": 2,
+            "warnings": 0
+          },
+          "135": {
+            "found": 22,
+            "sized": 22,
+            "warnings": 0
+          },
+          "140": {
+            "found": 93,
+            "sized": 93,
+            "warnings": 0
+          },
+          "155": {
+            "found": 131,
+            "sized": 131,
+            "warnings": 1
+          },
+          "160": {
+            "found": 84,
+            "sized": 84,
+            "warnings": 0
+          },
+          "165": {
+            "found": 15,
+            "sized": 15,
+            "warnings": 0
+          },
+          "170": {
+            "found": 33,
+            "sized": 33,
+            "warnings": 0
+          },
+          "175": {
+            "found": 108,
+            "sized": 108,
+            "warnings": 0
+          },
+          "185": {
+            "found": 11,
+            "sized": 11,
+            "warnings": 0
+          },
+          "195": {
+            "found": 172,
+            "sized": 171,
+            "warnings": 1
+          },
+          "205": {
+            "found": 3,
+            "sized": 2,
+            "warnings": 0
+          },
+          "210": {
+            "found": 0,
+            "sized": 1,
+            "warnings": 0
+          },
+          "215": {
+            "found": 5,
+            "sized": 5,
+            "warnings": 0
+          },
+          "220": {
+            "found": 36,
+            "sized": 36,
+            "warnings": 0
+          },
+          "225": {
+            "found": 10,
+            "sized": 10,
+            "warnings": 0
+          },
+          "230": {
+            "found": 11,
+            "sized": 10,
+            "warnings": 0
+          },
+          "235": {
+            "found": 2,
+            "sized": 3,
+            "warnings": 0
+          },
+          "240": {
+            "found": 10,
+            "sized": 10,
+            "warnings": 0
+          },
+          "245": {
+            "found": 5,
+            "sized": 5,
+            "warnings": 0
+          },
+          "250": {
+            "found": 34,
+            "sized": 33,
+            "warnings": 0
+          },
+          "255": {
+            "found": 8,
+            "sized": 9,
+            "warnings": 0
+          },
+          "260": {
+            "found": 6,
+            "sized": 6,
+            "warnings": 0
+          },
+          "270": {
+            "found": 12,
+            "sized": 12,
+            "warnings": 0
+          },
+          "275": {
+            "found": 9,
+            "sized": 9,
+            "warnings": 0
+          },
+          "280": {
+            "found": 11,
+            "sized": 11,
+            "warnings": 0
+          },
+          "285": {
+            "found": 8,
+            "sized": 8,
+            "warnings": 0
+          },
+          "290": {
+            "found": 98,
+            "sized": 97,
+            "warnings": 1
+          },
+          "295": {
+            "found": 6,
+            "sized": 5,
+            "warnings": 0
+          }
+        },
+        "completed": false,
+        "timed_out_s": 300.00112191699736
+      }
+    ],
+    "agent": {
+      "protocol": 1,
+      "version": "0.1.0",
+      "undo_available": false
+    },
+    "handshake_s": 1.314247250003973,
+    "root": "/",
+    "volume": {
+      "mount": "/",
+      "name": "Root filesystem",
+      "kind": "Hdd",
+      "capacity": 489997189120,
+      "free": 19093053440,
+      "removable": false,
+      "external": false
+    },
+    "process_exit": 0
+  },
+  "devbox_followup": {
+    "label": "devbox-followup",
+    "home": "/home/bye",
+    "started_utc": "2026-11-13T14:29:37Z",
+    "runs": [
+      {
+        "run": 1,
+        "first_cached_s": null,
+        "first_found_s": 0.1050512920046458,
+        "first_sized_s": 0.14207570800499525,
+        "started_s": 0.10496533300465671,
+        "finished_s": null,
+        "ready_s": null,
+        "found": 3567,
+        "sized": 3554,
+        "warnings": 74,
+        "cached_items": 0,
+        "timeline": [
+          {
+            "s": 0.105,
+            "event": "started"
+          },
+          {
+            "s": 0.1051,
+            "event": "found"
+          },
+          {
+            "s": 0.1051,
+            "event": "found"
+          },
+          {
+            "s": 0.1052,
+            "event": "found"
+          },
+          {
+            "s": 0.1052,
+            "event": "found"
+          },
+          {
+            "s": 0.1053,
+            "event": "found"
+          },
+          {
+            "s": 0.1053,
+            "event": "found"
+          },
+          {
+            "s": 0.1055,
+            "event": "found"
+          },
+          {
+            "s": 0.1056,
+            "event": "found"
+          },
+          {
+            "s": 0.1056,
+            "event": "found"
+          },
+          {
+            "s": 0.1056,
+            "event": "found"
+          },
+          {
+            "s": 0.1056,
+            "event": "found"
+          },
+          {
+            "s": 0.1209,
+            "event": "found"
+          },
+          {
+            "s": 0.121,
+            "event": "found"
+          },
+          {
+            "s": 0.121,
+            "event": "found"
+          },
+          {
+            "s": 0.121,
+            "event": "found"
+          }
+        ],
+        "buckets": {
+          "0": {
+            "found": 459,
+            "sized": 452,
+            "warnings": 4
+          },
+          "5": {
+            "found": 44,
+            "sized": 44,
+            "warnings": 3
+          },
+          "10": {
+            "found": 24,
+            "sized": 22,
+            "warnings": 1
+          },
+          "15": {
+            "found": 22,
+            "sized": 21,
+            "warnings": 0
+          },
+          "20": {
+            "found": 39,
+            "sized": 38,
+            "warnings": 1
+          },
+          "25": {
+            "found": 51,
+            "sized": 52,
+            "warnings": 0
+          },
+          "30": {
+            "found": 7,
+            "sized": 7,
+            "warnings": 1
+          },
+          "35": {
+            "found": 6,
+            "sized": 6,
+            "warnings": 1
+          },
+          "40": {
+            "found": 1,
+            "sized": 2,
+            "warnings": 0
+          },
+          "45": {
+            "found": 64,
+            "sized": 64,
+            "warnings": 1
+          },
+          "50": {
+            "found": 75,
+            "sized": 73,
+            "warnings": 2
+          },
+          "55": {
+            "found": 75,
+            "sized": 76,
+            "warnings": 0
+          },
+          "60": {
+            "found": 32,
+            "sized": 32,
+            "warnings": 1
+          },
+          "65": {
+            "found": 7,
+            "sized": 6,
+            "warnings": 1
+          },
+          "70": {
+            "found": 14,
+            "sized": 14,
+            "warnings": 0
+          },
+          "75": {
+            "found": 11,
+            "sized": 11,
+            "warnings": 0
+          },
+          "80": {
+            "found": 4,
+            "sized": 3,
+            "warnings": 0
+          },
+          "85": {
+            "found": 1,
+            "sized": 3,
+            "warnings": 0
+          },
+          "90": {
+            "found": 33,
+            "sized": 32,
+            "warnings": 1
+          },
+          "95": {
+            "found": 4,
+            "sized": 3,
+            "warnings": 0
+          },
+          "100": {
+            "found": 3,
+            "sized": 4,
+            "warnings": 0
+          },
+          "105": {
+            "found": 1,
+            "sized": 1,
+            "warnings": 0
+          },
+          "110": {
+            "found": 4,
+            "sized": 5,
+            "warnings": 0
+          },
+          "115": {
+            "found": 6,
+            "sized": 5,
+            "warnings": 0
+          },
+          "120": {
+            "found": 18,
+            "sized": 17,
+            "warnings": 0
+          },
+          "125": {
+            "found": 1,
+            "sized": 3,
+            "warnings": 0
+          },
+          "130": {
+            "found": 17,
+            "sized": 17,
+            "warnings": 1
+          },
+          "140": {
+            "found": 8,
+            "sized": 8,
+            "warnings": 1
+          },
+          "145": {
+            "found": 6,
+            "sized": 6,
+            "warnings": 0
+          },
+          "150": {
+            "found": 6,
+            "sized": 6,
+            "warnings": 0
+          },
+          "155": {
+            "found": 8,
+            "sized": 8,
+            "warnings": 0
+          },
+          "160": {
+            "found": 12,
+            "sized": 10,
+            "warnings": 0
+          },
+          "165": {
+            "found": 6,
+            "sized": 6,
+            "warnings": 0
+          },
+          "170": {
+            "found": 1,
+            "sized": 1,
+            "warnings": 0
+          },
+          "175": {
+            "found": 3,
+            "sized": 3,
+            "warnings": 0
+          },
+          "180": {
+            "found": 6,
+            "sized": 7,
+            "warnings": 1
+          },
+          "185": {
+            "found": 4,
+            "sized": 4,
+            "warnings": 0
+          },
+          "190": {
+            "found": 10,
+            "sized": 10,
+            "warnings": 1
+          },
+          "195": {
+            "found": 6,
+            "sized": 6,
+            "warnings": 0
+          },
+          "200": {
+            "found": 33,
+            "sized": 32,
+            "warnings": 1
+          },
+          "210": {
+            "found": 2,
+            "sized": 4,
+            "warnings": 0
+          },
+          "215": {
+            "found": 10,
+            "sized": 8,
+            "warnings": 0
+          },
+          "220": {
+            "found": 6,
+            "sized": 8,
+            "warnings": 0
+          },
+          "225": {
+            "found": 175,
+            "sized": 173,
+            "warnings": 0
+          },
+          "230": {
+            "found": 2,
+            "sized": 4,
+            "warnings": 0
+          },
+          "245": {
+            "found": 1,
+            "sized": 0,
+            "warnings": 0
+          },
+          "250": {
+            "found": 7,
+            "sized": 8,
+            "warnings": 0
+          },
+          "255": {
+            "found": 9,
+            "sized": 8,
+            "warnings": 1
+          },
+          "260": {
+            "found": 11,
+            "sized": 11,
+            "warnings": 0
+          },
+          "265": {
+            "found": 5,
+            "sized": 4,
+            "warnings": 0
+          },
+          "270": {
+            "found": 7,
+            "sized": 8,
+            "warnings": 0
+          },
+          "275": {
+            "found": 2,
+            "sized": 1,
+            "warnings": 0
+          },
+          "280": {
+            "found": 3,
+            "sized": 4,
+            "warnings": 0
+          },
+          "285": {
+            "found": 2,
+            "sized": 4,
+            "warnings": 0
+          },
+          "290": {
+            "found": 7,
+            "sized": 8,
+            "warnings": 1
+          },
+          "295": {
+            "found": 1,
+            "sized": 0,
+            "warnings": 1
+          },
+          "300": {
+            "found": 8,
+            "sized": 6,
+            "warnings": 0
+          },
+          "305": {
+            "found": 43,
+            "sized": 43,
+            "warnings": 1
+          },
+          "310": {
+            "found": 1,
+            "sized": 1,
+            "warnings": 1
+          },
+          "315": {
+            "found": 69,
+            "sized": 70,
+            "warnings": 0
+          },
+          "320": {
+            "found": 6,
+            "sized": 6,
+            "warnings": 2
+          },
+          "325": {
+            "found": 6,
+            "sized": 5,
+            "warnings": 1
+          },
+          "330": {
+            "found": 6,
+            "sized": 7,
+            "warnings": 1
+          },
+          "335": {
+            "found": 8,
+            "sized": 7,
+            "warnings": 1
+          },
+          "340": {
+            "found": 1,
+            "sized": 2,
+            "warnings": 0
+          },
+          "345": {
+            "found": 3,
+            "sized": 3,
+            "warnings": 0
+          },
+          "350": {
+            "found": 5,
+            "sized": 6,
+            "warnings": 0
+          },
+          "355": {
+            "found": 5,
+            "sized": 4,
+            "warnings": 2
+          },
+          "360": {
+            "found": 167,
+            "sized": 165,
+            "warnings": 3
+          },
+          "365": {
+            "found": 28,
+            "sized": 29,
+            "warnings": 1
+          },
+          "370": {
+            "found": 50,
+            "sized": 49,
+            "warnings": 1
+          },
+          "375": {
+            "found": 1,
+            "sized": 1,
+            "warnings": 1
+          },
+          "385": {
+            "found": 49,
+            "sized": 50,
+            "warnings": 0
+          },
+          "390": {
+            "found": 126,
+            "sized": 126,
+            "warnings": 0
+          },
+          "395": {
+            "found": 3,
+            "sized": 4,
+            "warnings": 0
+          },
+          "400": {
+            "found": 9,
+            "sized": 8,
+            "warnings": 1
+          },
+          "405": {
+            "found": 220,
+            "sized": 217,
+            "warnings": 4
+          },
+          "410": {
+            "found": 7,
+            "sized": 8,
+            "warnings": 0
+          },
+          "415": {
+            "found": 563,
+            "sized": 564,
+            "warnings": 2
+          },
+          "420": {
+            "found": 0,
+            "sized": 0,
+            "warnings": 1
+          },
+          "425": {
+            "found": 1,
+            "sized": 0,
+            "warnings": 0
+          },
+          "430": {
+            "found": 81,
+            "sized": 81,
+            "warnings": 1
+          },
+          "435": {
+            "found": 55,
+            "sized": 55,
+            "warnings": 1
+          },
+          "440": {
+            "found": 32,
+            "sized": 32,
+            "warnings": 0
+          },
+          "445": {
+            "found": 65,
+            "sized": 64,
+            "warnings": 3
+          },
+          "450": {
+            "found": 0,
+            "sized": 0,
+            "warnings": 1
+          },
+          "455": {
+            "found": 31,
+            "sized": 31,
+            "warnings": 1
+          },
+          "460": {
+            "found": 63,
+            "sized": 63,
+            "warnings": 2
+          },
+          "470": {
+            "found": 0,
+            "sized": 0,
+            "warnings": 1
+          },
+          "475": {
+            "found": 6,
+            "sized": 6,
+            "warnings": 1
+          },
+          "480": {
+            "found": 0,
+            "sized": 0,
+            "warnings": 1
+          },
+          "485": {
+            "found": 1,
+            "sized": 2,
+            "warnings": 0
+          },
+          "490": {
+            "found": 0,
+            "sized": 0,
+            "warnings": 1
+          },
+          "500": {
+            "found": 5,
+            "sized": 4,
+            "warnings": 0
+          },
+          "510": {
+            "found": 1,
+            "sized": 2,
+            "warnings": 1
+          },
+          "515": {
+            "found": 28,
+            "sized": 27,
+            "warnings": 1
+          },
+          "520": {
+            "found": 43,
+            "sized": 44,
+            "warnings": 1
+          },
+          "525": {
+            "found": 32,
+            "sized": 32,
+            "warnings": 2
+          },
+          "530": {
+            "found": 1,
+            "sized": 0,
+            "warnings": 1
+          },
+          "535": {
+            "found": 49,
+            "sized": 49,
+            "warnings": 0
+          },
+          "540": {
+            "found": 15,
+            "sized": 15,
+            "warnings": 0
+          },
+          "545": {
+            "found": 25,
+            "sized": 26,
+            "warnings": 1
+          },
+          "550": {
+            "found": 68,
+            "sized": 67,
+            "warnings": 1
+          },
+          "555": {
+            "found": 1,
+            "sized": 2,
+            "warnings": 2
+          },
+          "565": {
+            "found": 0,
+            "sized": 0,
+            "warnings": 1
+          },
+          "570": {
+            "found": 5,
+            "sized": 4,
+            "warnings": 1
+          },
+          "580": {
+            "found": 118,
+            "sized": 118,
+            "warnings": 1
+          },
+          "585": {
+            "found": 68,
+            "sized": 68,
+            "warnings": 0
+          },
+          "595": {
+            "found": 7,
+            "sized": 8,
+            "warnings": 0
+          }
+        },
+        "completed": false,
+        "max_frame_gap_s": 15.547868666995782,
+        "max_scan_event_gap_s": 15.547868666995782,
+        "timed_out_s": 600.0010595830026
+      }
+    ],
+    "agent": {
+      "protocol": 1,
+      "version": "0.1.0",
+      "undo_available": false
+    },
+    "handshake_s": 0.29619958399416646,
+    "root": "/",
+    "volume": {
+      "mount": "/",
+      "name": "Root filesystem",
+      "kind": "Hdd",
+      "capacity": 489997189120,
+      "free": 19092320256,
+      "removable": false,
+      "external": false
+    },
+    "process_exit": 0
+  }
+}

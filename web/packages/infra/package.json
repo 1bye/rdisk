@@ -1,0 +1,24 @@
+{
+  "name": "@web/infra",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "check-types": "tsc --noEmit",
+    "dev": "alchemy dev",
+    "deploy": "alchemy deploy --profile personal --stage prod --force",
+    "destroy": "alchemy destroy --profile personal --stage prod"
+  },
+  "dependencies": {
+    "zod": "catalog:"
+  },
+  "devDependencies": {
+    "@alchemy.run/cloudflare": "2.0.0-beta.88",
+    "@effect/platform-bun": "4.2.1",
+    "@effect/platform-node": "4.2.1",
+    "@web/config": "workspace:*",
+    "alchemy": "2.0.0-beta.88",
+    "effect": "4.2.1",
+    "typescript": "catalog:",
+    "varlock": "catalog:"
+  }
+}

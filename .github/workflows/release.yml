@@ -1,0 +1,83 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  macos:
+    name: rdisk (${{ matrix.target }})
+    runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [aarch64-apple-darwin, x86_64-apple-darwin]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust target
+        run: rustup target add ${{ matrix.target }}
+
+      - name: Build rdisk
+        run: cargo build --release --locked -p rdisk --bin rdisk --target ${{ matrix.target }}
+
+      - name: Package
+        run: |
+          mkdir -p dist/rdisk
+          cp "target/${{ matrix.target }}/release/rdisk" "dist/rdisk/rdisk"
+          tar -czf "dist/rdisk-${{ matrix.target }}.tar.gz" -C dist rdisk
+          (cd dist && shasum -a 256 "rdisk-${{ matrix.target }}.tar.gz" > "rdisk-${{ matrix.target }}.tar.gz.sha256")
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rdisk-${{ matrix.target }}
+          path: dist/*
+
+  agent-linux:
+    name: rdisk-agent (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [x86_64-unknown-linux-musl, aarch64-unknown-linux-musl]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust target
+        run: rustup target add ${{ matrix.target }}
+
+      - name: Build rdisk-agent
+        run: cargo build --release --locked -p rdisk-agent --bin rdisk-agent --target ${{ matrix.target }}
+
+      - name: Package
+        run: |
+          mkdir -p dist
+          cp "target/${{ matrix.target }}/release/rdisk-agent" "dist/rdisk-agent-${{ matrix.target }}"
+          (cd dist && sha256sum "rdisk-agent-${{ matrix.target }}" > "rdisk-agent-${{ matrix.target }}.sha256")
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rdisk-agent-${{ matrix.target }}
+          path: dist/*
+
+  release:
+    name: GitHub Release
+    needs: [macos, agent-linux]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/*
+          generate_release_notes: true

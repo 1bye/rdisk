@@ -1,5 +1,8 @@
 //! System-SSH transport with protocol negotiation and optional target-matched agent upload.
 
+mod config;
+
+pub use config::{ConfiguredHost, configured_hosts};
 use rdisk_model::{PROTOCOL_VERSION, Request, Response};
 use std::{
     collections::BTreeMap,
@@ -126,12 +129,34 @@ fn ssh(host: &str) -> io::Result<Command> {
     Ok(command)
 }
 
+/// Observable stages of [`Remote::connect_with`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConnectStage {
+    /// The host was reached but has no matching agent; uploading this many bytes.
+    Installing {
+        /// Size of the agent binary being uploaded.
+        bytes: u64,
+    },
+}
+
 impl Remote {
     /// Connects using the user's SSH configuration and negotiates the exact agent version.
     ///
     /// # Errors
     /// Returns connection, protocol mismatch, unsupported target, or upload failures.
     pub fn connect(host: &str, agents: &Agents) -> io::Result<Self> {
+        Self::connect_with(host, agents, |_| {})
+    }
+
+    /// Like [`Remote::connect`], reporting an agent upload before it starts.
+    ///
+    /// # Errors
+    /// Returns connection, protocol mismatch, unsupported target, or upload failures.
+    pub fn connect_with(
+        host: &str,
+        agents: &Agents,
+        stage: impl Fn(ConnectStage),
+    ) -> io::Result<Self> {
         if let Ok(remote) = Self::launch(host) {
             return Ok(remote);
         }
@@ -161,6 +186,9 @@ impl Remote {
             ))
         })?;
         let mut file = fs::File::open(binary)?;
+        stage(ConnectStage::Installing {
+            bytes: file.metadata()?.len(),
+        });
         let mut child=ssh(host)?.arg("umask 077; d=\"$HOME/.local/share/rdisk/bin\"; mkdir -p \"$d\" || exit; p=$(mktemp \"$d/.agent.XXXXXXXX\") || exit; trap 'rm -f \"$p\"' EXIT; cat > \"$p\" && chmod 700 \"$p\" && mv -f \"$p\" \"$d/rdisk-agent\"").stdin(Stdio::piped()).spawn()?;
         let result = (|| -> io::Result<()> {
             let mut input = child

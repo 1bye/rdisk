@@ -1,9 +1,14 @@
 //! Disk-map navigation and two-level squarified layout.
 
 use super::*;
+use crate::motion;
 use gpui::prelude::FluentBuilder;
 use rdisk_model::{MapKind, MapNode, MapSnapshot};
-use std::path::{Component, Path};
+use std::{
+    collections::HashMap,
+    path::{Component, Path},
+    sync::Weak,
+};
 
 const SIDEBAR: f32 = 280.;
 const GAP: f32 = 16.;
@@ -71,6 +76,8 @@ pub(super) struct MapView {
     focus: Address,
     expanded: BTreeSet<Address>,
     scroll: gpui::ScrollHandle,
+    layout: Option<TileLayout>,
+    marks: Option<(bool, HashMap<PathBuf, Mark>)>,
 }
 
 impl MapView {
@@ -82,6 +89,8 @@ impl MapView {
             focus: Address::default(),
             expanded: BTreeSet::from([Address::default()]),
             scroll: gpui::ScrollHandle::new(),
+            layout: None,
+            marks: None,
         }
     }
 
@@ -91,10 +100,20 @@ impl MapView {
     }
 
     pub(super) fn reset_paths(&mut self) {
+        self.layout = None;
+        self.invalidate_marks();
         self.location = Address::default();
         self.focus = Address::default();
         self.expanded = BTreeSet::from([Address::default()]);
         self.scroll.set_offset(gpui::point(px(0.), px(0.)));
+    }
+
+    pub(super) fn has_marks(&self) -> bool {
+        self.marks.is_some()
+    }
+
+    pub(super) fn invalidate_marks(&mut self) {
+        self.marks = None;
     }
 
     fn drill(&mut self, address: Address, tree: &MapNode) {
@@ -201,24 +220,77 @@ impl DiskView {
         })
     }
 
-    fn map_mark(&self, map: &MapSnapshot, address: &Address) -> Mark {
-        let mut mark = Mark::Neutral;
-        for item in self.map_items(map, address) {
-            if self.state.selection.0.contains(&item.id) {
-                return Mark::Selected;
-            }
-            mark = Mark::Found;
+    fn prepare_map_marks(&mut self, data_volume: bool) {
+        if self
+            .map_view
+            .marks
+            .as_ref()
+            .is_some_and(|(data, _)| *data == data_volume)
+        {
+            return;
         }
-        mark
+
+        let excluded = self.excluded.get(&self.disk_key());
+        let mut marks = HashMap::new();
+        for item in &self.state.items {
+            if excluded.is_some_and(|ids| ids.contains(&item.id)) {
+                continue;
+            }
+            let path = if data_volume {
+                normalized(&item.path)
+            } else {
+                &item.path
+            };
+            let selected = self.state.selection.0.contains(&item.id);
+            for ancestor in path.ancestors() {
+                if let Some(mark) = marks.get_mut(ancestor) {
+                    if *mark == Mark::Selected || !selected {
+                        // All higher ancestors already carry at least this mark.
+                        break;
+                    }
+                    *mark = Mark::Selected;
+                } else {
+                    marks.insert(
+                        ancestor.to_owned(),
+                        if selected {
+                            Mark::Selected
+                        } else {
+                            Mark::Found
+                        },
+                    );
+                }
+            }
+        }
+        self.map_view.marks = Some((data_volume, marks));
     }
 
-    fn show_map_items(
-        &mut self,
-        ids: &BTreeSet<String>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.item_filter = Some(ids.clone());
+    fn map_mark(&self, map: &MapSnapshot, address: &Address) -> Mark {
+        let Some((data_volume, marks)) = &self.map_view.marks else {
+            return Mark::Neutral;
+        };
+        address
+            .path(&map.root)
+            .and_then(|path| {
+                marks
+                    .get(if *data_volume {
+                        normalized(&path)
+                    } else {
+                        &path
+                    })
+                    .copied()
+            })
+            .unwrap_or(Mark::Neutral)
+    }
+
+    fn show_map_items(&mut self, address: &Address, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(map) = &self.state.map else {
+            return;
+        };
+        self.item_filter = Some(
+            self.map_items(map, address)
+                .map(|item| item.id.clone())
+                .collect(),
+        );
         self.map_view.active = false;
         self.expanded_item = None;
         self.rebuild_rows(true, cx);
@@ -269,8 +341,14 @@ impl DiskView {
                     self.map_view.focus = focus.child(child);
                 }
             }
-            "enter" => self.map_view.drill(focus, tree),
-            "backspace" | "escape" => self.map_view.up(&location),
+            "enter" => {
+                self.map_slide_x = motion::PX_8;
+                self.map_view.drill(focus, tree);
+            }
+            "backspace" | "escape" => {
+                self.map_slide_x = -motion::PX_8;
+                self.map_view.up(&location);
+            }
             _ => return,
         }
         window.prevent_default();
@@ -278,9 +356,13 @@ impl DiskView {
         cx.notify();
     }
 
-    pub(super) fn map_panel(&self, window: &Window, cx: &mut Context<Self>) -> gpui::AnyElement {
+    pub(super) fn map_panel(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
         let theme = *rake::theme::current::<Theme>();
-        let Some(map) = self.state.map.as_deref() else {
+        let Some(map) = self.state.map.clone() else {
             return rake::view! {
                 <section id="map-empty" class="flex-1 items-center justify-center" style={|s|s.gap(px(8.))}>
                     if !self.state.map_running {
@@ -298,17 +380,33 @@ impl DiskView {
                 </section>
             }.into_any_element();
         };
+        self.prepare_map_marks(map.root.starts_with(DATA));
         let tree = &map.tree;
         let location = self.map_view.location.nearest(tree);
         let focus = self.map_view.focus.nearest(tree);
         let node = location.node(tree).unwrap_or(tree);
         let focused = focus.node(tree).unwrap_or(tree);
-        let rows = self
-            .map_view
-            .rows(tree)
-            .into_iter()
-            .map(|(address, node, parent)| self.map_row(map, &focus, address, node, parent, cx))
-            .collect::<Vec<_>>();
+        let rows = gpui::div()
+            .id("map-folders")
+            .role(gpui::accesskit::Role::Tree)
+            .aria_label("Disk folders")
+            .flex()
+            .flex_col()
+            .w(px(SIDEBAR))
+            .pl(px(12.))
+            .flex_shrink_0()
+            .min_h(px(0.))
+            .overflow_y_scroll()
+            .track_scroll(&self.map_view.scroll)
+            .gap(px(1.))
+            .children(
+                self.map_view
+                    .rows(tree)
+                    .into_iter()
+                    .map(|(address, node, parent)| {
+                        self.map_row(&map, &focus, address, node, parent, cx)
+                    }),
+            );
         let mut parent = Address::default();
         let mut crumbs = vec![self.map_crumb(
             parent.clone(),
@@ -321,15 +419,11 @@ impl DiskView {
             crumbs.push(glyph(Glyph::Chevron(false), 9., theme.faint));
             crumbs.push(self.map_crumb(parent.clone(), segment.0.clone(), location == parent, cx));
         }
-        let matches = self.map_items(map, &focus);
-        let mut bytes = 0u64;
-        let ids: BTreeSet<_> = matches
-            .map(|item| {
-                bytes = bytes.saturating_add(item.bytes.0);
-                item.id.clone()
-            })
-            .collect();
-        let count = ids.len();
+        let (count, bytes) = self
+            .map_items(&map, &focus)
+            .fold((0, 0u64), |(count, bytes), item| {
+                (count + 1, bytes.saturating_add(item.bytes.0))
+            });
         let title = if focus.0.is_empty() {
             self.state.disk_name.clone()
         } else {
@@ -341,13 +435,30 @@ impl DiskView {
         let size = window.viewport_size();
         let w = (f32::from(size.width) - SIDEBAR - GAP - RIGHT).max(0.);
         let h = (f32::from(size.height) - 52. - TOP - LOCATION - DETAILS - BOTTOM).max(0.);
-        let tiles = self.map_tiles(
-            map,
-            &location,
-            &focus,
-            node,
-            Rect { x: 0., y: 0., w, h },
-            cx,
+        let frame = Rect { x: 0., y: 0., w, h };
+        if !self.map_view.layout.as_ref().is_some_and(|layout| {
+            layout.snapshot.ptr_eq(&Arc::downgrade(&map))
+                && layout.location == location
+                && layout.frame == frame
+        }) {
+            self.map_view.layout = Some(TileLayout::new(&map, &location, node, frame));
+        }
+        let tiles = gpui::div().absolute().size_full().children(
+            self.map_view
+                .layout
+                .iter()
+                .flat_map(|layout| &layout.tiles)
+                .map(|tile| {
+                    let child = &node.children[tile.child];
+                    let address = location.child(child);
+                    let (node, address) = if let Some(index) = tile.grandchild {
+                        let node = &child.children[index];
+                        (node, address.child(node))
+                    } else {
+                        (child, address)
+                    };
+                    self.map_tile(&map, &focus, address, node, tile, cx)
+                }),
         );
         let back = location.clone();
         let protected = self
@@ -361,14 +472,13 @@ impl DiskView {
             <section id="map-panel" focus={&self.map_view.keyboard} class="flex-row flex-1 min-h-0"
                 style={|s|s.gap(px(GAP)).pt(px(TOP)).pb(px(BOTTOM))}
                 on:key-down={cx.listener(Self::map_key)}>
-                {gpui::div().id("map-folders").role(gpui::accesskit::Role::Tree).aria_label("Disk folders")
-                    .flex().flex_col().w(px(SIDEBAR)).pl(px(12.)).flex_shrink_0().min_h(px(0.))
-                    .overflow_y_scroll().track_scroll(&self.map_view.scroll).gap(px(1.)).children(rows)}
+                {rows}
                 <section class="flex-1 min-w-0 min-h-0" style={|s|s.pr(px(RIGHT))}>
                     <header class="flex-row items-center" style={|s|s.h(px(LOCATION)).pb(px(6.)).gap(px(8.)).flex_shrink_0().overflow_hidden()}>
                         <button id="map-back" aria-label="Up one folder" disabled={location.0.is_empty()}
                             style={|s|icon_button(s,theme).size(px(28.))}
                             on:click={cx.listener(move |this,_,window,cx| {
+                                this.map_slide_x = -motion::PX_8;
                                 this.map_view.up(&back);
                                 this.map_view.keyboard.focus(window,cx);
                                 cx.notify();
@@ -383,7 +493,9 @@ impl DiskView {
                                 on:click={cx.listener(|_,_,_,cx|cx.emit(Intent::Map))}>"Refresh"</button>
                         }
                     </header>
-                    <div id="treemap" class="relative flex-1 min-h-0" style={|s|s.overflow_hidden()}>{gpui::div().absolute().size_full().children(tiles)}</div>
+                    <div id="treemap" class="relative flex-1 min-h-0" style={|s|s.overflow_hidden()}>
+                        {motion::enter_x(tiles,format!("treemap-{:?}",location.0),motion::OPEN,self.map_slide_x)}
+                    </div>
                     <footer id="map-details" class="flex-row items-center" style={|s|s.h(px(DETAILS)).flex_shrink_0().gap(px(10.))}>
                         <p ellipsis class="min-w-0" style={|s|s.font_weight(FontWeight::MEDIUM)}>{title}</p>
                         <p style={|s|s.flex_shrink_0().font_family("Geist Mono").text_size(px(12.)).text_color(theme.muted)}>
@@ -408,7 +520,7 @@ impl DiskView {
                         }
                         if count > 0 {
                             <button id="map-show-items" class="flex-row items-center" style={|s|outlined(s,theme).h(px(28.)).flex_shrink_0().gap(px(6.)).debug_selector(||"map-show-items".into())}
-                                on:click={cx.listener(move |this,_,window,cx|this.show_map_items(&ids,window,cx))}>
+                                on:click={cx.listener(move |this,_,window,cx|this.show_map_items(&focus,window,cx))}>
                                 <p>{format!("Show {count} {}",if count == 1 {"item"} else {"items"})}</p>
                                 <p style={|s|s.font_family("Geist Mono").text_size(px(11.5)).text_color(theme.muted)}>{format!("· {}",space_label(Bytes(bytes)))}</p>
                                 <p style={|s|s.text_color(theme.secondary)}>"→"</p>
@@ -430,16 +542,31 @@ impl DiskView {
         let theme = *rake::theme::current::<Theme>();
         let depth = address.0.len();
         let id = format!("map-crumb-{depth}");
-        rake::view! {
+        let crumb = rake::view! {
             <button id={id} style={|s|s.debug_selector(||format!("map-crumb-{depth}")).h(px(28.)).min_w(px(0.)).text_color(if current {theme.ink} else {theme.muted}).text_size(px(12.)).hover(|s|s.text_color(theme.ink))}
                 on:click={cx.listener(move |this,_,window,cx| {
-                    if let Some(map)=&this.state.map { this.map_view.drill(address.clone(),&map.tree); }
+                    if let Some(map)=&this.state.map {
+                        this.map_slide_x = -motion::PX_8;
+                        this.map_view.drill(address.clone(),&map.tree);
+                    }
                     this.map_view.keyboard.focus(window,cx);
                     cx.notify();
                 })}>
-                <p ellipsis>{name}</p>
+                <p ellipsis>{name.clone()}</p>
             </button>
-        }.into_any_element()
+        }.into_any_element();
+        // Recipe 17: a crumb that appears on drill eases in from the left.
+        if current {
+            crumb
+        } else {
+            motion::enter_x(
+                gpui::div().child(crumb),
+                format!("crumb-in-{name}"),
+                motion::QUICK,
+                -motion::PX_6,
+            )
+            .into_any_element()
+        }
     }
 
     fn map_row(
@@ -475,17 +602,21 @@ impl DiskView {
         };
         rake::view! {
             <div id={id} role={gpui::accesskit::Role::TreeItem} aria-label={format!("{name}, {}",space_label(node.bytes))}
-                class="flex-row items-center"
+                class="flex-row items-center relative"
                 style={|s|s.aria_selected(focused).h(px(26.)).flex_shrink_0().pl(px(8.+depth as f32*13.)).pr(px(10.)).gap(px(7.)).rounded(px(6.)).cursor_pointer()
-                    .when(focused,|s|s.bg(theme.inset)).hover(|s|s.bg(theme.inset))}
+                    .hover(|s|s.bg(theme.inset))}
                 on:click={cx.listener(move |this,event:&gpui::ClickEvent,window,cx|{
                     if event.click_count() == 2 && let Some(map)=&this.state.map {
+                        this.map_slide_x = motion::PX_8;
                         this.map_view.drill(address.clone(), &map.tree);
                     }
                     this.map_view.focus=address.clone();
                     this.map_view.keyboard.focus(window,cx);
                     cx.notify();
                 })}>
+                if focused {
+                    {pill(theme.inset)}
+                }
                 if expandable {
                     <button id="expand" aria-label={if open {"Collapse folder"} else {"Expand folder"}} aria-expanded={open}
                         style={|s|s.w(px(9.)).h(px(24.)).flex_shrink_0()}
@@ -510,70 +641,22 @@ impl DiskView {
         }.into_any_element()
     }
 
-    fn map_tiles(
-        &self,
-        map: &MapSnapshot,
-        location: &Address,
-        focus: &Address,
-        node: &MapNode,
-        rect: Rect,
-        cx: &mut Context<Self>,
-    ) -> Vec<gpui::AnyElement> {
-        let mut tiles = Vec::new();
-        for (index, (child, frame)) in squarify(&node.children, rect).into_iter().enumerate() {
-            let address = location.child(child);
-            let inner = Rect {
-                x: frame.x + 4.,
-                y: frame.y + 24.,
-                w: frame.w - 8.,
-                h: frame.h - 28.,
-            };
-            let children = squarify(&child.children, inner);
-            tiles.push(self.map_tile(
-                map,
-                focus,
-                address.clone(),
-                Tile {
-                    node: child,
-                    frame,
-                    shade: index,
-                    parent: !children.is_empty(),
-                },
-                cx,
-            ));
-            for (index, (node, frame)) in children.into_iter().enumerate() {
-                tiles.push(self.map_tile(
-                    map,
-                    focus,
-                    address.child(node),
-                    Tile {
-                        node,
-                        frame,
-                        shade: index,
-                        parent: false,
-                    },
-                    cx,
-                ));
-            }
-        }
-        tiles
-    }
-
     fn map_tile(
         &self,
         map: &MapSnapshot,
         focus: &Address,
         address: Address,
-        tile: Tile<'_>,
+        node: &MapNode,
+        tile: &Tile,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let theme = *rake::theme::current::<Theme>();
         let Tile {
-            node,
             frame,
             shade,
             parent,
-        } = tile;
+            ..
+        } = *tile;
         let mark = self.map_mark(map, &address);
         let focused = *focus == address;
         let bg = match mark {
@@ -596,26 +679,45 @@ impl DiskView {
             None
         };
         let label = format!("{} · {}", node.name, space_label(node.bytes));
-        let header = address.clone();
-        let id = format!("map-tile-{:?}", address.0);
         let labelled =
             frame.w > 46. && frame.h > 30. && (parent || focused || mark != Mark::Neutral);
         let named = !labelled && frame.w > 80. && frame.h > 40.;
-        rake::view! {
-            <div id={id} aria-label={label.clone()} tooltip={tooltip(label.clone())}
-                style={|s|s.absolute().left(px(frame.x+1.)).top(px(frame.y+1.)).w(px((frame.w-2.).max(0.))).h(px((frame.h-2.).max(0.)))
-                    .rounded(px(if parent {5.} else {3.})).bg(bg).overflow_hidden().cursor_pointer()
-                    .when_some(ring,|s,(width,color)|s.border(px(width)).border_color(color))}
-                on:click={cx.listener(move |this,event:&gpui::ClickEvent,window,cx| {
-                    if event.click_count() == 2 && let Some(map)=&this.state.map {
-                        this.map_view.drill(address.clone(),&map.tree);
+        let header = (labelled && parent).then(|| address.clone());
+        let tile = gpui::div()
+            .id(SharedString::from(format!("map-tile-{:?}", address.0)))
+            .flex()
+            .flex_col()
+            .aria_label(label.clone())
+            .tooltip(tooltip(label))
+            .absolute()
+            .left(px(frame.x + 1.))
+            .top(px(frame.y + 1.))
+            .w(px(frame.w - 2.))
+            .h(px(frame.h - 2.))
+            .rounded(px(if parent { 5. } else { 3. }))
+            .bg(bg)
+            .overflow_hidden()
+            .cursor_pointer()
+            .when_some(ring, |s, (width, color)| {
+                s.border(px(width)).border_color(color)
+            })
+            .on_click(
+                cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
+                    if event.click_count() == 2
+                        && let Some(map) = &this.state.map
+                    {
+                        this.map_view.drill(address.clone(), &map.tree);
                     }
-                    this.map_view.focus=address.clone();
-                    if let Some(parent)=address.parent() {this.map_view.expand_ancestors(parent);}
-                    this.map_view.keyboard.focus(window,cx);
+                    this.map_view.focus = address.clone();
+                    if let Some(parent) = address.parent() {
+                        this.map_view.expand_ancestors(parent);
+                    }
+                    this.map_view.keyboard.focus(window, cx);
                     cx.notify();
-                })}>
-                if labelled && parent {
+                }),
+            );
+        let tile = if let Some(header) = header {
+            tile.child(rake::view! {
                     <button id="map-tile-heading" aria-label={format!("Open {}",node.name)} class="flex-row items-center"
                         style={|s|s.h(px(23.)).w_full().px(px(7.)).justify_start().gap(px(6.)).text_color(ink).text_size(px(11.5))}
                         on:click={cx.listener(move |this,_,window,cx| {
@@ -629,16 +731,22 @@ impl DiskView {
                             <p style={|s|s.font_family("Geist Mono").text_size(px(10.5))}>{space_label(node.bytes)}</p>
                         }
                     </button>
-                } else if labelled {
+            })
+        } else if labelled {
+            tile.child(rake::view! {
                     <div style={|s|s.px(px(6.)).pt(px(4.)).text_color(ink).text_size(px(11.))}>
                         <p ellipsis>{node.name.clone()}</p>
                         <p ellipsis style={|s|s.font_family("Geist Mono").text_size(px(10.5))}>{space_label(node.bytes)}</p>
                     </div>
-                } else if named {
+            })
+        } else if named {
+            tile.child(rake::view! {
                     <p ellipsis style={|s|s.px(px(6.)).pt(px(4.)).text_color(theme.muted).text_size(px(11.))}>{node.name.clone()}</p>
-                }
-            </div>
-        }.into_any_element()
+            })
+        } else {
+            tile
+        };
+        tile.into_any_element()
     }
 }
 
@@ -660,14 +768,65 @@ fn map_legend(label: &'static str, color: gpui::Rgba, theme: Theme) -> impl Into
         .child(label)
 }
 
-struct Tile<'a> {
-    node: &'a MapNode,
+struct TileLayout {
+    snapshot: Weak<MapSnapshot>,
+    location: Address,
+    frame: Rect,
+    tiles: Vec<Tile>,
+}
+
+impl TileLayout {
+    fn new(snapshot: &Arc<MapSnapshot>, location: &Address, node: &MapNode, frame: Rect) -> Self {
+        let mut tiles = Vec::new();
+        for (shade, (child, outer)) in squarify(&node.children, frame).into_iter().enumerate() {
+            if !outer.visible() {
+                continue;
+            }
+            let inner = Rect {
+                x: outer.x + 4.,
+                y: outer.y + 24.,
+                w: outer.w - 8.,
+                h: outer.h - 28.,
+            };
+            let children = squarify(&node.children[child].children, inner);
+            tiles.push(Tile {
+                child,
+                grandchild: None,
+                frame: outer,
+                shade,
+                parent: !children.is_empty(),
+            });
+            for (shade, (grandchild, frame)) in children.into_iter().enumerate() {
+                if frame.visible() {
+                    tiles.push(Tile {
+                        child,
+                        grandchild: Some(grandchild),
+                        frame,
+                        shade,
+                        parent: false,
+                    });
+                }
+            }
+        }
+        Self {
+            snapshot: Arc::downgrade(snapshot),
+            location: location.clone(),
+            frame,
+            tiles,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Tile {
+    child: usize,
+    grandchild: Option<usize>,
     frame: Rect,
     shade: usize,
     parent: bool,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct Rect {
     x: f32,
     y: f32,
@@ -675,17 +834,28 @@ struct Rect {
     h: f32,
 }
 
-fn squarify(nodes: &[MapNode], mut frame: Rect) -> Vec<(&MapNode, Rect)> {
+impl Rect {
+    fn visible(self) -> bool {
+        // A one-pixel gutter on each side leaves these tiles with no painted area.
+        self.w > 2. && self.h > 2.
+    }
+}
+
+fn squarify(nodes: &[MapNode], mut frame: Rect) -> Vec<(usize, Rect)> {
     if frame.w <= 0. || frame.h <= 0. {
         return Vec::new();
     }
-    let mut nodes: Vec<_> = nodes.iter().filter(|node| node.bytes.0 > 0).collect();
-    nodes.sort_by_key(|node| std::cmp::Reverse(node.bytes.0));
-    let total: f64 = nodes.iter().map(|node| node.bytes.0 as f64).sum();
+    let mut nodes: Vec<_> = nodes
+        .iter()
+        .enumerate()
+        .filter(|(_, node)| node.bytes.0 > 0)
+        .collect();
+    nodes.sort_by_key(|(_, node)| std::cmp::Reverse(node.bytes.0));
+    let total: f64 = nodes.iter().map(|(_, node)| node.bytes.0 as f64).sum();
     let scale = f64::from(frame.w) * f64::from(frame.h) / total;
     let mut result = Vec::with_capacity(nodes.len());
     let mut remaining = nodes.as_slice();
-    while let Some(first) = remaining.first() {
+    while let Some((_, first)) = remaining.first() {
         let wide = frame.w >= frame.h;
         let side = f64::from(frame.w.min(frame.h));
         if side <= 0. {
@@ -699,7 +869,7 @@ fn squarify(nodes: &[MapNode], mut frame: Rect) -> Vec<(&MapNode, Rect)> {
         };
         let mut score = worst(area, max);
         let mut count = 1;
-        for node in &remaining[1..] {
+        for (_, node) in &remaining[1..] {
             let small = node.bytes.0 as f64 * scale;
             let next = worst(area + small, small);
             if next > score {
@@ -712,7 +882,7 @@ fn squarify(nodes: &[MapNode], mut frame: Rect) -> Vec<(&MapNode, Rect)> {
         let thickness = (area / side) as f32;
         let (row, rest) = remaining.split_at(count);
         let mut offset = 0.;
-        for node in row {
+        for (index, node) in row {
             let length = (side * (node.bytes.0 as f64 * scale) / area) as f32;
             let rect = if wide {
                 Rect {
@@ -729,7 +899,7 @@ fn squarify(nodes: &[MapNode], mut frame: Rect) -> Vec<(&MapNode, Rect)> {
                     h: thickness,
                 }
             };
-            result.push((*node, rect));
+            result.push((*index, rect));
             offset += length;
         }
         if wide {

@@ -323,6 +323,79 @@ fn unchanged_responses_and_empty_refreshes_do_not_publish() {
 }
 
 #[test]
+fn automatic_refresh_replaces_results_and_keeps_a_completed_scan_on_error() {
+    use std::time::{Duration, Instant};
+
+    let home = tempfile::tempdir().expect("fixture home");
+    let (backend, _) = Backend::new(home.path().into()).expect("backend");
+    let root = backend.home.join("disk");
+    let create_project = |name: &str| {
+        let project = root.join(name);
+        fs::create_dir_all(project.join("target/debug")).expect("project output");
+        fs::write(
+            project.join("Cargo.toml"),
+            "[package]\nname = \"fixture\"\n",
+        )
+        .expect("project manifest");
+        fs::write(project.join("target/debug/entry"), [0; 8192]).expect("project entry");
+    };
+    create_project("first");
+    backend
+        .scan(
+            "local".into(),
+            root.clone(),
+            "Fixture".into(),
+            ScanMode::Deep,
+        )
+        .expect("initial scan");
+    let first = backend.snapshot();
+    assert_eq!(first.items.len(), 1);
+    backend
+        .request(
+            "local",
+            Request::Selection {
+                ids: vec![first.items[0].id.clone()],
+                on: false,
+            },
+        )
+        .expect("deselect the original item");
+
+    create_project("second");
+    let poll = |until: &mut dyn FnMut(io::Result<Vec<Response>>) -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !until(backend.request("local", Request::Refresh)) {
+            assert!(
+                Instant::now() < deadline,
+                "refresh did not observe disk changes"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    };
+    poll(&mut |result| {
+        result.expect("refresh changed files");
+        backend.snapshot().items.len() == 2
+    });
+    let refreshed = backend.snapshot();
+    assert_eq!(refreshed.phase, Phase::Ready);
+    assert!(!refreshed.refreshing_scan);
+    assert!(!refreshed.selection.0.contains(&first.items[0].id));
+    assert!(refreshed.scan_finished_at > first.scan_finished_at);
+
+    fs::rename(&root, root.with_file_name("removed-disk")).expect("remove the watched root");
+    poll(&mut |result| result.is_err());
+    let after_error = backend.snapshot();
+    assert_eq!(after_error.phase, Phase::Ready);
+    assert!(!after_error.refreshing_scan);
+    assert_eq!(after_error.items, refreshed.items);
+    assert_eq!(after_error.selection, refreshed.selection);
+    assert_eq!(after_error.scan_finished_at, refreshed.scan_finished_at);
+    assert!(matches!(
+        backend.request("local", Request::Results).expect("agent inventory").as_slice(),
+        [Response::Results(items), Response::Ready] if items == &refreshed.items
+    ));
+}
+
+#[test]
 fn plans_omit_session_exclusions_even_when_a_fresh_scan_preselects_them() {
     let home = tempfile::tempdir().expect("fixture home");
     let (backend, _) = Backend::new(home.path().into()).expect("backend");
@@ -348,7 +421,7 @@ fn plans_omit_session_exclusions_even_when_a_fresh_scan_preselects_them() {
     assert!(scanned.selection.0.contains(&excluded.id));
 
     backend
-        .plan_excluding("local", std::slice::from_ref(&excluded.id))
+        .plan_excluding("local", &scanned.root, std::slice::from_ref(&excluded.id))
         .expect("plan with exclusions");
 
     let plan = backend.snapshot().plan.expect("published plan");
@@ -357,6 +430,58 @@ fn plans_omit_session_exclusions_even_when_a_fresh_scan_preselects_them() {
         "the other cleanup items should remain"
     );
     assert!(!plan.items.iter().any(|item| item.id == excluded.id));
+}
+
+#[test]
+fn checkbox_edits_apply_only_to_current_items_and_reach_cleanup_review() {
+    let home = tempfile::tempdir().expect("fixture home");
+    let (backend, _) = Backend::new(home.path().into()).expect("backend");
+    let cache = backend.home.join(".npm/_cacache");
+    fs::create_dir_all(&cache).expect("fixture cache");
+    fs::write(cache.join("entry"), [0; 8192]).expect("cache entry");
+    backend
+        .scan(
+            "local".into(),
+            backend.home.clone(),
+            "Fixture".into(),
+            ScanMode::Quick,
+        )
+        .expect("scan the fixture");
+    let scanned = backend.snapshot();
+    let id = &scanned.items[0].id;
+    assert!(scanned.selection.0.contains(id));
+
+    backend
+        .select_items(
+            "local",
+            &scanned.root,
+            1,
+            vec![id.clone(), "removed-item".into()],
+            false,
+        )
+        .expect("apply the surviving part of the checkbox edit");
+    assert!(!backend.snapshot().selection.0.contains(id));
+    backend
+        .select_items("local", &scanned.root, 2, vec![id.clone()], true)
+        .expect("apply the next checkbox edit");
+    assert_eq!(backend.snapshot().selection_revision, 2);
+    backend
+        .select_items(
+            "local",
+            &scanned.root.join("other"),
+            3,
+            vec![id.clone()],
+            false,
+        )
+        .expect("acknowledge a checkbox edit from another disk");
+    let selected = backend.snapshot();
+    assert!(selected.selection.0.contains(id));
+    assert_eq!(selected.selection_revision, 3);
+
+    backend
+        .plan_excluding("local", &scanned.root, &[])
+        .expect("plan after checkbox edits");
+    assert_eq!(&backend.snapshot().plan.expect("plan").items[0].id, id);
 }
 
 #[test]

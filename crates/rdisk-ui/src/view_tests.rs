@@ -48,6 +48,9 @@ fn disk_view(state: State, cx: &mut Context<DiskView>) -> DiskView {
 fn test_context() -> gpui::TestAppContext {
     let cx = gpui::TestAppContext::single();
     cx.update(|cx| {
+        // Animations render their final state immediately so fixed-coordinate
+        // clicks land on settled layout. Reduce-motion behavior is covered too.
+        cx.set_reduce_motion(true);
         rake::theme::install(cx, Theme::default());
         cx.text_system()
             .add_fonts(vec![
@@ -242,7 +245,7 @@ fn add_host_modal_traps_focus_and_blocks_background_interactions() {
         (view.list.viewport_bounds(), view.list.logical_scroll_top())
     });
 
-    click(&mut cx, window, gpui::point(px(660.), px(26.)));
+    click(&mut cx, window, gpui::point(px(370.), px(98.)));
     draw(&mut cx, window);
     window
         .update(&mut cx, |view, window, _| {
@@ -347,9 +350,62 @@ fn add_host_modal_traps_focus_and_blocks_background_interactions() {
     assert!(matches!(events.borrow().as_slice(), [Intent::Connect(host)] if host == "devbox"));
     window
         .update(&mut cx, |view, window, _| {
+            assert!(view.connecting && view.host_cancel_focus.is_focused(window));
+            assert!(
+                view.connect_progress()
+                    .is_some_and(|c| c.step == crate::ConnectStep::Connecting)
+            );
+        })
+        .expect("submit keeps the dialog open with progress");
+    window
+        .update(&mut cx, |view, window, cx| view.connect_host(window, cx))
+        .expect("resubmit while running");
+    assert_eq!(events.borrow().len(), 1, "a running attempt is not resent");
+
+    let report = |step, error: Option<&'static str>| {
+        move |view: &mut DiskView, _: &mut Window, cx: &mut Context<DiskView>| {
+            let mut next = view.state.clone();
+            next.connect = Some(crate::Connecting {
+                host: "devbox".into(),
+                step,
+                agent_bytes: Some(2_100_000),
+                error: error.map(str::to_owned),
+            });
+            view.set_state(next, cx);
+        }
+    };
+    window
+        .update(
+            &mut cx,
+            report(
+                crate::ConnectStep::Installing,
+                Some("Permission denied (publickey)"),
+            ),
+        )
+        .expect("report failure");
+    draw(&mut cx, window);
+    press_key(&mut cx, window, "tab");
+    press_key(&mut cx, window, "tab");
+    window
+        .update(&mut cx, |view, window, _| {
+            assert!(
+                view.host_focus.is_focused(window),
+                "failure re-enables the field"
+            );
+        })
+        .expect("field focus after failure");
+    press_key(&mut cx, window, "enter");
+    assert_eq!(events.borrow().len(), 2, "Enter retries after a failure");
+
+    window
+        .update(&mut cx, report(crate::ConnectStep::Done, None))
+        .expect("report success");
+    draw(&mut cx, window);
+    window
+        .update(&mut cx, |view, window, _| {
             assert!(!view.connecting && view.add_host_focus.is_focused(window));
         })
-        .expect("submit returns focus");
+        .expect("success closes the dialog and returns focus");
 }
 
 #[test]
@@ -398,7 +454,9 @@ fn home_opens_disks_quick_scan_and_back_and_keeps_cached_scan_summaries() {
     assert!(cx.read(|cx| window.read(cx).unwrap().home));
     click(&mut cx, window, gpui::point(px(105.), px(116.)));
     assert!(
-        matches!(events.borrow().as_slice(),[Intent::OpenDisk {root,..}] if root==std::path::Path::new("/fixture"))
+        matches!(events.borrow().as_slice(),[Intent::Scan {root,mode:ScanMode::Quick,..}] if root==std::path::Path::new("/fixture")),
+        "{:?}",
+        events.borrow()
     );
     window
         .update(&mut cx, |view, _, cx| {
@@ -610,7 +668,7 @@ fn row_actions_reveal_and_exclude_only_the_expanded_project() {
         .unwrap();
     press_key(&mut cx, window, "enter");
     assert!(
-        matches!(events.borrow().last(),Some(Intent::Plan {excluded}) if excluded==&["rust:00000"])
+        matches!(events.borrow().last(),Some(Intent::Plan {excluded,..}) if excluded==&["rust:00000"])
     );
 }
 
@@ -687,11 +745,25 @@ fn primary_action_stops_scanning_and_only_plans_when_ready() {
         .update(&mut cx, |view, window, cx| {
             let mut next = view.state.clone();
             next.phase = Phase::Ready;
+            next.refreshing_scan = true;
+            view.set_state(next, cx);
+            view.clean_focus.focus(window, cx);
+        })
+        .expect("start a background refresh");
+    draw(&mut cx, window);
+    assert!(cx.read(|cx| !window.read(cx).unwrap().rendered_rows.is_empty()));
+    press_key(&mut cx, window, "enter");
+    assert!(matches!(events.borrow().as_slice(), [Intent::Cancel]));
+
+    window
+        .update(&mut cx, |view, window, cx| {
+            let mut next = view.state.clone();
+            next.refreshing_scan = false;
             next.message.clear();
             view.set_state(next, cx);
             view.clean_focus.focus(window, cx);
         })
-        .expect("finish scan");
+        .expect("finish the background refresh");
     draw(&mut cx, window);
     press_key(&mut cx, window, "enter");
     assert!(matches!(
@@ -730,6 +802,60 @@ fn primary_action_stops_scanning_and_only_plans_when_ready() {
     assert!(
         matches!(events.borrow().last(), Some(Intent::Scan { root, mode: rdisk_model::ScanMode::Deep, .. }) if root == std::path::Path::new("/fixture"))
     );
+}
+
+#[test]
+fn checkboxes_toggle_immediately_during_a_refresh() {
+    let mut cx = test_context();
+    let mut snapshot = state(2);
+    snapshot.refreshing_scan = true;
+    let window = cx.open_window(gpui::size(px(960.), px(620.)), |_, cx| {
+        disk_view(snapshot.clone(), cx)
+    });
+    let events = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let captured = events.clone();
+    let _subscription = window
+        .update(&mut cx, |_, _, cx| {
+            cx.subscribe_self(move |_, intent: &Intent, _| {
+                captured.borrow_mut().push(intent.clone())
+            })
+        })
+        .expect("subscribe to checkbox clicks");
+    draw(&mut cx, window);
+    let bounds = |cx: &mut gpui::TestAppContext, selector| {
+        gpui::VisualTestContext::from_window(window.into(), cx)
+            .debug_bounds(selector)
+            .expect("checkbox is rendered")
+            .center()
+    };
+    let category = bounds(&mut cx, "select-Developer");
+    let row = bounds(&mut cx, "select-rust:00000");
+    click(&mut cx, window, category);
+    click(&mut cx, window, row);
+    click(&mut cx, window, row);
+    assert!(matches!(
+        events.borrow().as_slice(),
+        [Intent::Select { on: false, revision: 1, ids: group, .. },
+         Intent::Select { on: true, revision: 2, ids: first, .. },
+         Intent::Select { on: false, revision: 3, ids: second, .. }]
+            if group.len() == 2 && first == &["rust:00000"] && second == first
+    ));
+    window
+        .update(&mut cx, |view, _, cx| {
+            assert!(view.state.selection.0.is_empty());
+            view.set_state(snapshot.clone(), cx);
+            assert!(
+                view.state.selection.0.is_empty(),
+                "refresh must preserve pending clicks"
+            );
+
+            snapshot.refreshing_scan = false;
+            snapshot.selection_revision = 3;
+            snapshot.selection.0.clear();
+            view.set_state(snapshot, cx);
+            assert!(view.pending_selection.is_empty(), "all clicks acknowledged");
+        })
+        .expect("reconcile selection with backend snapshots");
 }
 
 #[test]
@@ -952,4 +1078,197 @@ fn large_list_only_builds_the_viewport_and_preserves_its_anchor() {
             0
         );
     });
+}
+
+/// Same fixtures as `test_context` but with motion enabled, so retained
+/// closing states and eased values can be observed before they settle.
+fn test_context_motion() -> gpui::TestAppContext {
+    let cx = gpui::TestAppContext::single();
+    cx.update(|cx| {
+        cx.set_reduce_motion(false);
+        rake::theme::install(cx, Theme::default());
+        cx.text_system()
+            .add_fonts(vec![
+                std::borrow::Cow::Borrowed(include_bytes!("../../../assets/fonts/Geist.ttf")),
+                std::borrow::Cow::Borrowed(include_bytes!("../../../assets/fonts/GeistMono.ttf")),
+            ])
+            .expect("fixture fonts");
+    });
+    cx
+}
+
+fn plan(items: &[rdisk_model::Item]) -> rdisk_model::CleanPlan {
+    rdisk_model::CleanPlan {
+        id: "fixture-plan".into(),
+        root: "/fixture".into(),
+        items: items.to_vec(),
+        skipped: vec![],
+        bytes: Bytes(items.iter().map(|item| item.bytes.0).sum()),
+    }
+}
+
+#[test]
+fn dismissed_plan_sheet_is_retained_for_the_close_animation() {
+    let mut cx = test_context_motion();
+    let window = cx.open_window(gpui::size(px(860.), px(560.)), |_, cx| {
+        let mut fixture = state(1);
+        fixture.plan = Some(plan(&fixture.items));
+        DiskView::new(fixture, cx)
+    });
+    window
+        .update(&mut cx, |view, _, cx| {
+            let mut next = view.state.clone();
+            next.plan = None;
+            view.set_state(next, cx);
+            assert!(view.closing_plan.is_some());
+        })
+        .expect("retain dismissed plan");
+    cx.executor()
+        .advance_clock(motion::QUICK + std::time::Duration::from_millis(50));
+    cx.run_until_parked();
+    cx.read(|cx| {
+        assert!(window.read(cx).expect("view").closing_plan.is_none());
+    });
+}
+
+#[test]
+fn dismissed_host_dialog_is_retained_for_the_close_animation() {
+    let mut cx = test_context_motion();
+    let window = cx.open_window(gpui::size(px(860.), px(560.)), |_, cx| {
+        disk_view(state(1), cx)
+    });
+    window
+        .update(&mut cx, |view, window, cx| {
+            view.connecting = true;
+            view.dismiss_host_dialog(window, cx);
+            assert!(view.connecting && view.connecting_closing);
+        })
+        .expect("retain closing dialog");
+    cx.executor()
+        .advance_clock(motion::QUICK + std::time::Duration::from_millis(50));
+    cx.run_until_parked();
+    window
+        .update(&mut cx, |view, _, _| assert!(!view.connecting))
+        .expect("dialog dropped after close");
+}
+
+#[test]
+fn reduce_motion_drops_closing_state_and_snaps_bands_immediately() {
+    let mut cx = test_context();
+    let window = cx.open_window(gpui::size(px(860.), px(560.)), |_, cx| {
+        let mut fixture = state(1);
+        fixture.plan = Some(plan(&fixture.items));
+        disk_view(fixture, cx)
+    });
+    window
+        .update(&mut cx, |view, window, cx| {
+            view.connecting = true;
+            view.dismiss_host_dialog(window, cx);
+            assert!(!view.connecting && !view.connecting_closing);
+            let mut next = view.state.clone();
+            next.plan = None;
+            next.items[0].bytes = Bytes(1 << 20);
+            view.set_state(next, cx);
+            assert!(view.closing_plan.is_none());
+            assert_eq!(
+                view.eased_bands,
+                view.band_bytes().map(|bytes| bytes as f64),
+                "bands snap to the new target under reduce motion"
+            );
+        })
+        .expect("reduce motion settles immediately");
+}
+
+#[test]
+fn matrix_bands_ease_toward_streamed_updates() {
+    let mut cx = test_context_motion();
+    let window = cx.open_window(gpui::size(px(860.), px(560.)), |_, cx| {
+        let mut fixture = state(4);
+        fixture.hosts.insert(
+            fixture.host.clone(),
+            Host {
+                machine: rdisk_model::Machine {
+                    id: fixture.host.clone(),
+                    name: "Fixture".into(),
+                    ssh: None,
+                },
+                volumes: vec![Volume {
+                    mount: fixture.root.clone(),
+                    name: fixture.disk_name.clone(),
+                    kind: VolumeKind::Ssd,
+                    capacity: Bytes(1_000_000),
+                    free: Bytes(400_000),
+                    removable: false,
+                    external: false,
+                }],
+            },
+        );
+        disk_view(fixture, cx)
+    });
+    draw(&mut cx, window);
+    window
+        .update(&mut cx, |view, _, cx| {
+            let mut next = view.state.clone();
+            next.items[0].bytes.0 += 1;
+            view.set_state(next, cx);
+            assert!(
+                view.band_animation.is_none(),
+                "sub-dot change schedules no work"
+            );
+
+            let mut next = view.state.clone();
+            next.items.iter_mut().for_each(|item| item.bytes.0 *= 8);
+            view.set_state(next, cx);
+            assert!(view.band_animation.is_some(), "visible change animates");
+            assert_ne!(view.eased_bands, view.band_target);
+
+            let mut next = view.state.clone();
+            next.message = "Unrelated status".into();
+            view.set_state(next, cx);
+            assert!(view.band_animation.is_some());
+        })
+        .expect("start band chase");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(1));
+    cx.run_until_parked();
+    window
+        .update(&mut cx, |view, _, cx| {
+            assert_eq!(view.eased_bands, view.band_target, "bands settled");
+            assert!(view.band_animation.is_none());
+
+            view.map_view.active = true;
+            let mut next = view.state.clone();
+            next.items.iter_mut().for_each(|item| item.bytes.0 *= 2);
+            view.set_state(next, cx);
+            assert_eq!(view.eased_bands, view.band_target);
+            assert!(view.band_animation.is_none(), "Map hides the matrix");
+        })
+        .expect("settle and switch tabs");
+}
+
+#[test]
+fn streaming_keeps_inventory_rows_until_the_list_is_visible_again() {
+    let mut cx = test_context();
+    let window = cx.open_window(gpui::size(px(860.), px(560.)), |_, cx| {
+        disk_view(state(2), cx)
+    });
+    window
+        .update(&mut cx, |view, _, cx| {
+            let rebuilds = view.row_rebuilds;
+            let first_focus = view.rows[0].focus.clone();
+            for count in 3..7 {
+                let mut next = state(count);
+                next.phase = Phase::Scanning;
+                view.set_state(next, cx);
+            }
+            assert_eq!(view.row_rebuilds, rebuilds);
+            assert_eq!(view.rows.len(), 2);
+            let mut next = view.state.clone();
+            next.phase = Phase::Ready;
+            view.set_state(next, cx);
+            assert_eq!(view.row_rebuilds, rebuilds + 1);
+            assert_eq!(view.rows.len(), 6);
+            assert_eq!(view.rows[0].focus, first_focus);
+        })
+        .expect("publish streamed inventory");
 }

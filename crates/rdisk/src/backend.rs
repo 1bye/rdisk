@@ -1,20 +1,35 @@
 //! Application-owned local/SSH sessions and the presentation snapshot shared by commands.
 
 use rdisk_agent::Session;
-use rdisk_model::{Machine, MapEvent, Request, Response, ScanEvent, ScanMode, Selection};
-use rdisk_remote::{Agents, Remote, Target};
+use rdisk_model::{Machine, MapEvent, Request, Response, ScanEvent, ScanMode, Selection, Skipped};
+use rdisk_remote::{Agents, ConnectStage, Remote, Target};
 use rdisk_scan::Cancellation;
-use rdisk_ui::{Host, Phase, State};
+use rdisk_ui::{ConnectStep, Connecting, Host, Phase, State, SuggestedHost};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs, io,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
 
 enum Connection {
     Local(Box<Session>),
     Remote(Remote),
+}
+
+const MAX_SCAN_WARNINGS: usize = 100;
+
+#[derive(Default)]
+struct ScanRefresh {
+    elapsed_ms: Option<u64>,
+    warnings: Vec<Skipped>,
+    needs_disk_access: bool,
+}
+
+fn disk_access_warning(warning: &Skipped) -> bool {
+    cfg!(target_os = "macos")
+        && (warning.reason.contains("Permission denied")
+            || warning.reason.contains("Operation not permitted"))
 }
 
 #[derive(Clone)]
@@ -152,6 +167,19 @@ impl Backend {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
+    pub(crate) fn busy(&self) -> bool {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).busy()
+    }
+
+    pub(crate) fn refresh_host(&self) -> Option<String> {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        (state.phase == Phase::Ready
+            && state.scan_mode == ScanMode::Deep
+            && !state.busy()
+            && state.plan.is_none())
+        .then(|| state.host.clone())
+    }
+
     pub(crate) fn update(&self, f: impl FnOnce(&mut State) -> bool) {
         self.update_with(&self.notify, f);
     }
@@ -174,10 +202,9 @@ impl Backend {
     }
 
     pub(crate) fn cancel_scan_on_quit(&self) {
-        let scanning = self
-            .state
-            .lock()
-            .is_ok_and(|state| state.phase == Phase::Scanning || state.map_running);
+        let scanning = self.state.lock().is_ok_and(|state| {
+            state.phase == Phase::Scanning || state.refreshing_scan || state.map_running
+        });
         if scanning {
             self.cancel();
         }
@@ -196,7 +223,44 @@ impl Backend {
     }
 
     pub(crate) fn connect(&self, host: String) -> io::Result<()> {
-        let remote = Remote::connect(&host, &self.agents)?;
+        let progress = |step: ConnectStep, agent_bytes: Option<u64>, error: Option<String>| {
+            self.update(|s| {
+                let next = Some(Connecting {
+                    host: host.clone(),
+                    step,
+                    agent_bytes: agent_bytes
+                        .or_else(|| s.connect.as_ref().and_then(|c| c.agent_bytes)),
+                    error,
+                });
+                let changed = s.connect != next;
+                s.connect = next;
+                changed
+            });
+        };
+        progress(ConnectStep::Connecting, None, None);
+        let result = self.connect_remote(&host, &progress);
+        if let Err(error) = &result {
+            let step = self
+                .snapshot()
+                .connect
+                .map_or(ConnectStep::Connecting, |c| c.step);
+            progress(step, None, Some(error.to_string()));
+        }
+        result
+    }
+
+    fn connect_remote(
+        &self,
+        host: &str,
+        progress: &impl Fn(ConnectStep, Option<u64>, Option<String>),
+    ) -> io::Result<()> {
+        let host = host.to_owned();
+        let remote = Remote::connect_with(&host, &self.agents, |stage| match stage {
+            ConnectStage::Installing { bytes } => {
+                progress(ConnectStep::Installing, Some(bytes), None);
+            }
+        })?;
+        progress(ConnectStep::Listing, None, None);
         let undo_available = remote.undo_available();
         self.connections
             .lock()
@@ -227,6 +291,7 @@ impl Backend {
             s.message = "Connected. Choose a disk on Home.".into();
             s.phase = Phase::Idle;
             s.scan_mode = ScanMode::Deep;
+            s.refreshing_scan = false;
             s.warnings.clear();
             s.map = None;
             s.map_running = false;
@@ -236,13 +301,62 @@ impl Backend {
             true
         });
         self.request(&host, Request::Volumes)?;
+        progress(ConnectStep::Done, None, None);
+        Ok(())
+    }
+
+    pub(crate) fn remove_host(&self, host: &str) -> io::Result<()> {
+        if host == "local" {
+            return Err(io::Error::other("this machine cannot be removed"));
+        }
+        let removed = self
+            .connections
+            .lock()
+            .map_err(|_| io::Error::other("connection state poisoned"))?
+            .remove(host);
+        drop(removed);
+        self.update(|s| {
+            let mut changed = s.hosts.remove(host).is_some();
+            if s.connect.as_ref().is_some_and(|c| c.host == host) {
+                s.connect = None;
+                changed = true;
+            }
+            if s.host == host {
+                s.host = "local".into();
+                s.root = PathBuf::new();
+                s.disk_name.clear();
+                s.phase = Phase::Idle;
+                s.items.clear();
+                s.selection = Selection::default();
+                s.plan = None;
+                s.report = None;
+                s.map = None;
+                s.map_running = false;
+                s.message.clear();
+                changed = true;
+            }
+            changed
+        });
         Ok(())
     }
 
     pub(crate) fn initialize(&self) -> io::Result<()> {
         let inventory = rdisk_volumes::list();
         let volumes = inventory.as_deref().unwrap_or_default();
+        let suggested: Vec<_> = rdisk_remote::configured_hosts(&self.home)
+            .into_iter()
+            .map(|host| SuggestedHost {
+                detail: match (host.user, host.hostname) {
+                    (Some(user), Some(name)) => format!("{user}@{name}"),
+                    (None, Some(name)) => name,
+                    (Some(user), None) => format!("{user}@{}", host.alias),
+                    (None, None) => String::new(),
+                },
+                alias: host.alias,
+            })
+            .collect();
         self.update(|s| {
+            s.suggested_hosts = suggested;
             // Startup discovery can finish after a command or another disk selection.
             if s.host == "local" && s.root.as_os_str().is_empty() {
                 let selected = volumes
@@ -355,19 +469,41 @@ impl Backend {
     }
 
     pub(crate) fn request(&self, host: &str, request: Request) -> io::Result<Vec<Response>> {
-        self.request_excluding(host, request, &[])
+        self.request_excluding(host, request, &[], None)
     }
 
-    pub(crate) fn plan_excluding(&self, host: &str, excluded: &[String]) -> io::Result<()> {
-        self.request_excluding(host, Request::Plan, excluded)
+    pub(crate) fn plan_excluding(
+        &self,
+        host: &str,
+        root: &Path,
+        excluded: &[String],
+    ) -> io::Result<()> {
+        self.request_excluding(host, Request::Plan, excluded, Some(root))
             .map(|_| ())
+    }
+
+    pub(crate) fn select_items(
+        &self,
+        host: &str,
+        root: &Path,
+        revision: u64,
+        ids: Vec<String>,
+        on: bool,
+    ) -> io::Result<()> {
+        let result = self.request_excluding(host, Request::Selection { ids, on }, &[], Some(root));
+        self.update(|state| {
+            state.selection_revision = revision;
+            true
+        });
+        result.map(|_| ())
     }
 
     fn request_excluding(
         &self,
         host: &str,
-        request: Request,
+        mut request: Request,
         excluded: &[String],
+        disk_root: Option<&Path>,
     ) -> io::Result<Vec<Response>> {
         if matches!(request, Request::Cancel) {
             self.cancel();
@@ -375,7 +511,8 @@ impl Backend {
         }
         let token = Cancellation::default();
         let mapping = matches!(request, Request::Map { .. });
-        let mut connections = if matches!(request, Request::Refresh) {
+        let refreshing = matches!(request, Request::Refresh);
+        let mut connections = if refreshing {
             self.connections.try_lock().map_err(|_| {
                 io::Error::new(
                     io::ErrorKind::WouldBlock,
@@ -392,10 +529,31 @@ impl Backend {
                 .state
                 .lock()
                 .map_err(|_| io::Error::other("presentation state poisoned"))?;
-            if matches!(request, Request::Refresh)
+            if let Some(root) = disk_root {
+                if state.host != host || state.root != root || !state.can_select() {
+                    return Ok(Vec::new());
+                }
+                if matches!(request, Request::Plan) && state.phase != Phase::Ready {
+                    return Ok(Vec::new());
+                }
+                if let Request::Selection { ids, .. } = &mut request {
+                    // A queued checkbox may refer to rows removed by the refresh.
+                    let cleanable: BTreeSet<_> = state
+                        .items
+                        .iter()
+                        .filter(|item| item.cleanable())
+                        .map(|item| item.id.as_str())
+                        .collect();
+                    ids.retain(|id| cleanable.contains(id.as_str()));
+                    if ids.is_empty() {
+                        return Ok(Vec::new());
+                    }
+                }
+            }
+            if refreshing
                 && (state.phase != Phase::Ready
                     || state.host != host
-                    || state.map_running
+                    || state.busy()
                     || state.scan_mode == ScanMode::Quick
                     || state.plan.is_some())
             {
@@ -467,6 +625,9 @@ impl Backend {
             });
         }
         let result = self.request_on(connection, host, request, &token);
+        if refreshing {
+            self.update(|state| std::mem::take(&mut state.refreshing_scan));
+        }
         if mapping {
             self.update(|state| {
                 state.map_running = false;
@@ -487,10 +648,11 @@ impl Backend {
         token: &Cancellation,
     ) -> io::Result<Vec<Response>> {
         let mapping = matches!(request, Request::Map { .. });
-        let previous = matches!(request, Request::Refresh).then(|| self.snapshot());
+        let refresh = matches!(request, Request::Refresh).then(Mutex::<ScanRefresh>::default);
         let responses = Mutex::new(Vec::new());
         let emit = |response: Response| {
             if let Response::Map(event) = response {
+                let mut old_map = None;
                 self.update(|state| {
                     if state.host != host || !state.map_running {
                         return false;
@@ -513,7 +675,7 @@ impl Backend {
                                     .as_ref()
                                     .is_none_or(|map| !map.cached && !map.complete)
                             {
-                                state.map = Some(Arc::new(snapshot));
+                                old_map = state.map.replace(Arc::new(snapshot));
                             }
                         }
                         MapEvent::Warning(warning) => {
@@ -528,27 +690,38 @@ impl Backend {
                     }
                     true
                 });
+                // A skipped presentation update may leave the backend holding the last reference.
+                drop(old_map);
                 return;
             }
-            if previous.is_some() && matches!(response, Response::Scan(ScanEvent::Started { .. })) {
-                self.update(|state| {
-                    state.phase = Phase::Scanning;
-                    state.scan_path = None;
-                    state.plan = None;
-                    state.warnings.clear();
-                    state.message = "Updating scan…".into();
-                    true
-                });
+            if let Some(refresh) = &refresh {
+                if let Response::Scan(event) = response {
+                    if matches!(event, ScanEvent::Started { .. }) {
+                        self.update(|state| {
+                            if state.host != host || state.root.as_os_str().is_empty() {
+                                return false;
+                            }
+                            state.refreshing_scan = true;
+                            true
+                        });
+                    } else if let Ok(mut refresh) = refresh.lock() {
+                        match event {
+                            ScanEvent::Warning(warning) => {
+                                refresh.needs_disk_access |= disk_access_warning(&warning);
+                                if refresh.warnings.len() < MAX_SCAN_WARNINGS {
+                                    refresh.warnings.push(warning);
+                                }
+                            }
+                            ScanEvent::Finished { elapsed_ms, .. } => {
+                                refresh.elapsed_ms = Some(elapsed_ms);
+                            }
+                            _ => {}
+                        }
+                    }
+                    return;
+                }
             } else if !mapping || !matches!(response, Response::Error(_)) {
                 self.apply(host, &response);
-            }
-            if let (Some(previous), Response::Results(items)) = (&previous, &response) {
-                self.update(|state| {
-                    let selection = previous.selection.reconciled(&previous.items, items);
-                    let changed = state.selection != selection;
-                    state.selection = selection;
-                    changed
-                });
             }
             // Streaming events are presentation updates; command results retain only final payloads.
             if !matches!(response, Response::Scan(_) | Response::Progress { .. })
@@ -623,6 +796,35 @@ impl Backend {
             }
         }) {
             return Err(io::Error::other(error.clone()));
+        }
+        if let Some(refresh) = refresh {
+            // Older agents can send Results before reporting a cancelled refresh.
+            let refresh = refresh
+                .into_inner()
+                .map_err(|_| io::Error::other("refresh state poisoned"))?;
+            if let Some(elapsed_ms) = refresh.elapsed_ms
+                && let Some(Response::Results(items)) = responses
+                    .iter()
+                    .find(|response| matches!(response, Response::Results(_)))
+            {
+                self.update(|state| {
+                    if state.host != host || !state.refreshing_scan {
+                        return false;
+                    }
+                    state.selection = state.selection.reconciled(&state.items, items);
+                    state.items.clone_from(items);
+                    state.warnings = refresh.warnings;
+                    state.needs_disk_access = refresh.needs_disk_access;
+                    state.scan_finished_at = Some(std::time::SystemTime::now());
+                    state.message = format!(
+                        "Scanned in {:.2} s · {} items",
+                        elapsed_ms as f64 / 1000.,
+                        items.len()
+                    );
+                    state.refreshing_scan = false;
+                    true
+                });
+            }
         }
         if let Request::Selection { ids, on } = request {
             self.update(|s| {
@@ -707,15 +909,11 @@ impl Backend {
                 }
                 ScanEvent::Warning(warning) => {
                     let access = s.needs_disk_access;
-                    if warning.reason.contains("Permission denied")
-                        || warning.reason.contains("Operation not permitted")
-                    {
-                        s.needs_disk_access = cfg!(target_os = "macos");
-                    }
+                    s.needs_disk_access |= disk_access_warning(warning);
                     let message = format!("{}: {}", warning.path.display(), warning.reason);
                     let mut changed = access != s.needs_disk_access || s.message != message;
                     s.message = message;
-                    if s.warnings.len() < 100 {
+                    if s.warnings.len() < MAX_SCAN_WARNINGS {
                         s.warnings.push(warning.clone());
                         changed = true;
                     }

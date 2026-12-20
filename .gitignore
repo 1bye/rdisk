@@ -11,3 +11,10 @@ crates/rdisk/assets/agents/*/rdisk-agent
 .*.rake-lock
 
 crates/rdisk/.bundle-assets/
+
+__pycache__/
+*.pyc
+
+# Private design scratch (not published)
+.teardown/
+.component-craft/

@@ -7,10 +7,13 @@ pub use journal::{Journal, TrashEntry};
 use rdisk_model::{Bytes, CleanAction, CleanPlan, CleanReport, Item, Selection, Skipped};
 use rdisk_rules::{Detector, Rule};
 use rdisk_scan::{Cancellation, Options};
+use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs, io,
+    fs::{self, OpenOptions},
+    io::{self, Write},
     ops::Bound::{Excluded, Unbounded},
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     process::Command,
 };
@@ -72,11 +75,33 @@ fn user_id() -> String {
     unsafe { libc::geteuid() }.to_string()
 }
 
+/// Scan context captured with a persisted plan so a later process can revalidate it.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PlanContext {
+    /// Canonical scan boundary recorded in the plan.
+    pub root: PathBuf,
+    /// Canonical user home used by catalog rule validation.
+    pub home: PathBuf,
+    /// Project inactivity threshold in days.
+    pub stale_days: u32,
+    /// Explicit shared CARGO_TARGET_DIR captured at plan time.
+    pub cargo_target: Option<PathBuf>,
+    /// OS temporary directory captured at plan time.
+    pub temporary: Option<PathBuf>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct StoredPlan {
+    plan: CleanPlan,
+    context: PlanContext,
+}
+
 /// Owns one pending plan and a durable undo journal. Callers cannot execute arbitrary paths.
 #[derive(Debug)]
 pub struct Cleaner {
     pending: Option<CleanPlan>,
     journal: Journal,
+    plan_file: Option<PathBuf>,
 }
 
 impl Cleaner {
@@ -88,12 +113,80 @@ impl Cleaner {
         Ok(Self {
             pending: None,
             journal: Journal::open(journal, trash)?,
+            plan_file: None,
         })
     }
 
-    /// Invalidates any previous plan after a new scan or selection change.
-    pub fn invalidate(&mut self) {
+    /// Persists issued plans at `path` so a separate process can claim and run them.
+    ///
+    /// Claims are atomic renames, so a plan id stays single-use across processes.
+    ///
+    /// # Errors
+    /// Rejects relative paths or parents that cannot be resolved.
+    pub fn set_plan_file(&mut self, path: PathBuf) -> io::Result<()> {
+        self.plan_file = Some(journal::resolve_parent(&path)?);
+        Ok(())
+    }
+
+    /// Drops the pending plan and its persisted copy after a scan or selection change.
+    ///
+    /// # Errors
+    /// Returns plan-file removal failures; the in-memory plan is always dropped.
+    pub fn invalidate(&mut self) -> io::Result<()> {
         self.pending = None;
+        self.remove_plan_file()
+    }
+
+    /// Claims the persisted plan issued for `plan_id` and returns the context needed to run it.
+    ///
+    /// The claim is an atomic rename, so two processes cannot adopt the same plan.
+    /// The caller must still pass `plan_id` to [`Cleaner::run`], which revalidates
+    /// every approved path immediately before acting on it.
+    ///
+    /// # Errors
+    /// Rejects unconfigured persistence, missing, corrupt, mismatched, or consumed plans.
+    pub fn load_plan(&mut self, plan_id: &str) -> io::Result<PlanContext> {
+        let Some(path) = self.plan_file.clone() else {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "plan persistence is not configured",
+            ));
+        };
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "unknown plan id; issue a new plan first",
+                ));
+            }
+            Err(error) => return Err(error),
+        };
+        let stored: StoredPlan = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+        if stored.plan.id != plan_id {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "plan id does not match the pending plan",
+            ));
+        }
+        let claim = path.with_file_name(format!(".claim-{}", Uuid::new_v4()));
+        match fs::rename(&path, &claim) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "plan was already consumed",
+                ));
+            }
+            Err(error) => return Err(error),
+        }
+        if fs::read(&claim)? != bytes {
+            let _ = fs::rename(&claim, &path);
+            return Err(io::Error::other("plan changed while loading; try again"));
+        }
+        fs::remove_file(&claim)?;
+        self.pending = Some(stored.plan);
+        Ok(stored.context)
     }
 
     /// Whether durable Trash entries can be restored, including after restarting the app.
@@ -111,7 +204,7 @@ impl Cleaner {
         items: &[Item],
         selection: &Selection,
     ) -> io::Result<CleanPlan> {
-        self.pending = None;
+        self.clear_pending()?;
         let root = fs::canonicalize(&options.root)?;
         let known_ids: BTreeSet<_> = items.iter().map(|item| item.id.as_str()).collect();
         if selection
@@ -180,6 +273,14 @@ impl Cleaner {
             skipped,
             bytes,
         };
+        let context = PlanContext {
+            root: plan.root.clone(),
+            home: options.home.clone(),
+            stale_days: options.stale_days,
+            cargo_target: options.cargo_target.clone(),
+            temporary: options.temporary.clone(),
+        };
+        self.store_plan(context, &plan)?;
         self.pending = Some(plan.clone());
         Ok(plan)
     }
@@ -208,6 +309,7 @@ impl Cleaner {
             .pending
             .take()
             .ok_or_else(|| io::Error::other("plan already consumed"))?;
+        self.remove_plan_file()?;
         if fs::canonicalize(&options.root)? != plan.root {
             return Err(io::Error::other("scan boundary changed"));
         }
@@ -298,8 +400,49 @@ impl Cleaner {
     /// # Errors
     /// Returns journal persistence errors; path conflicts are reported as skipped.
     pub fn undo(&mut self) -> io::Result<CleanReport> {
-        self.pending = None;
+        self.clear_pending()?;
         self.journal.undo()
+    }
+
+    fn clear_pending(&mut self) -> io::Result<()> {
+        self.pending = None;
+        self.remove_plan_file()
+    }
+
+    fn remove_plan_file(&self) -> io::Result<()> {
+        if let Some(path) = &self.plan_file
+            && let Err(error) = fs::remove_file(path)
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn store_plan(&self, context: PlanContext, plan: &CleanPlan) -> io::Result<()> {
+        let Some(path) = &self.plan_file else {
+            return Ok(());
+        };
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+            fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
+        }
+        let temporary = path.with_extension(format!("{}.tmp", Uuid::new_v4()));
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temporary)?;
+        file.write_all(&serde_json::to_vec(&StoredPlan {
+            plan: plan.clone(),
+            context,
+        })?)?;
+        file.sync_all()?;
+        fs::rename(&temporary, path)?;
+        if let Some(parent) = path.parent() {
+            fs::File::open(parent)?.sync_all()?;
+        }
+        Ok(())
     }
 }
 

@@ -1,0 +1,389 @@
+:root {
+  --bg: #0a0a0a;
+  --fg: #e8e8e6;
+  --mute: #7c7c79;
+  --dim: #3d3d3b;
+  --line: #1c1c1b;
+  --sans: "Inter", ui-sans-serif, -apple-system, "SF Pro Text", system-ui, sans-serif;
+  --mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, monospace;
+  --ease: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+* {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+html {
+  background: var(--bg);
+  color: var(--fg);
+}
+body {
+  font-family: var(--sans);
+  font-size: 16px;
+  line-height: 1.6;
+  -webkit-font-smoothing: antialiased;
+}
+a {
+  color: var(--fg);
+  text-decoration: underline;
+  text-decoration-color: var(--dim);
+  text-underline-offset: 3px;
+  transition: text-decoration-color 0.2s;
+}
+a:hover {
+  text-decoration-color: var(--fg);
+}
+::selection {
+  background: var(--fg);
+  color: var(--bg);
+}
+:focus-visible {
+  outline: 1px solid var(--fg);
+  outline-offset: 3px;
+  border-radius: 4px;
+}
+
+main {
+  max-width: 560px;
+  margin: 0 auto;
+  padding: 120px 24px 96px;
+}
+
+.name {
+  font-size: 16px;
+  font-weight: 500;
+  margin-bottom: 20px;
+}
+.intro {
+  color: var(--mute);
+  text-wrap: pretty;
+}
+.intro em {
+  font-style: normal;
+  color: var(--fg);
+}
+
+/* Drive */
+.drive {
+  margin: 72px 0;
+  display: grid;
+  grid-template-columns: 200px 1fr;
+  gap: 40px;
+  align-items: center;
+}
+.ring {
+  position: relative;
+  width: 200px;
+  aspect-ratio: 1;
+}
+.ring svg {
+  width: 100%;
+  height: 100%;
+  transform: rotate(-90deg);
+}
+.ring .track {
+  stroke: var(--line);
+}
+.ring .seg {
+  transition:
+    stroke-dasharray 1.2s var(--ease),
+    stroke-dashoffset 1.2s var(--ease);
+}
+.ring-center {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-content: center;
+  text-align: center;
+}
+.ring-value {
+  font-size: 28px;
+  font-weight: 500;
+  letter-spacing: -0.03em;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.1;
+}
+.ring-value small {
+  font-size: 13px;
+  color: var(--mute);
+  margin-left: 2px;
+  letter-spacing: 0;
+}
+.ring-state {
+  font-size: 12px;
+  color: var(--mute);
+  margin-top: 4px;
+  transition: opacity 0.4s;
+}
+
+.legend {
+  list-style: none;
+  font-size: 14px;
+  display: grid;
+  gap: 6px;
+}
+.legend li {
+  display: grid;
+  grid-template-columns: 8px 1fr auto;
+  gap: 12px;
+  align-items: center;
+  color: var(--mute);
+  transition: color 0.5s;
+}
+.legend li i {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  transition: opacity 0.5s;
+}
+.legend li b {
+  font-weight: 400;
+  color: var(--fg);
+  font-variant-numeric: tabular-nums;
+  transition: color 0.5s;
+}
+.legend li.gone,
+.legend li.gone b {
+  color: var(--dim);
+}
+.legend li.gone i {
+  opacity: 0.25;
+}
+
+/* Commands */
+.cmds {
+  list-style: none;
+  display: grid;
+  gap: 4px;
+}
+.cmds li {
+  display: grid;
+  grid-template-columns: 120px 1fr;
+  gap: 16px;
+}
+.cmds code {
+  font-family: var(--mono);
+  font-size: 14px;
+  color: var(--fg);
+}
+.cmds span {
+  color: var(--mute);
+}
+
+/* Terminal */
+.term {
+  margin-top: 72px;
+  font-family: var(--mono);
+  font-size: 12.5px;
+  line-height: 1.8;
+  white-space: pre;
+  color: var(--mute);
+  min-height: 330px;
+  overflow-x: auto;
+}
+.term .c {
+  color: var(--fg);
+}
+.term .p {
+  color: var(--dim);
+}
+.caret {
+  display: inline-block;
+  width: 7px;
+  height: 14px;
+  background: var(--mute);
+  vertical-align: -2px;
+  animation: blink 1s steps(1) infinite;
+}
+@keyframes blink {
+  50% {
+    opacity: 0;
+  }
+}
+
+.links {
+  margin-top: 72px;
+  display: flex;
+  gap: 20px;
+  font-size: 14px;
+  color: var(--mute);
+}
+
+/* Load-in, once */
+.in {
+  opacity: 0;
+  transform: translateY(8px);
+  filter: blur(3px);
+  animation: enter 0.9s var(--ease) forwards;
+}
+@keyframes enter {
+  to {
+    opacity: 1;
+    transform: none;
+    filter: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .in {
+    animation: none;
+    opacity: 1;
+    transform: none;
+    filter: none;
+  }
+  .ring .seg {
+    transition: none;
+  }
+  .caret {
+    animation: none;
+  }
+}
+
+@media (max-width: 520px) {
+  main {
+    padding-top: 72px;
+  }
+  .drive {
+    grid-template-columns: 1fr;
+    justify-items: start;
+    gap: 28px;
+  }
+  .legend {
+    width: 100%;
+  }
+  .cmds li {
+    grid-template-columns: 1fr;
+    gap: 0;
+    margin-bottom: 8px;
+  }
+}
+/* Shared by the disc variants; builds on /style.css */
+.stage {
+  margin: 64px 0 0;
+}
+.disc {
+  position: relative;
+  width: 100%;
+  height: 260px;
+}
+.disc canvas {
+  display: block;
+}
+
+.readout {
+  margin-top: 20px;
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+}
+.ro-val {
+  font-size: 28px;
+  font-weight: 500;
+  letter-spacing: -0.03em;
+  font-variant-numeric: tabular-nums;
+}
+.ro-val small {
+  font-size: 14px;
+  color: var(--mute);
+  margin-left: 3px;
+  letter-spacing: 0;
+}
+.ro-state {
+  font-size: 14px;
+  color: var(--mute);
+}
+
+.term-box {
+  margin-top: 32px;
+  border: 1px solid #242423;
+  border-radius: 12px;
+}
+.term-box .term {
+  margin: 0;
+  padding: 20px 22px;
+  min-height: 0;
+  height: 362px;
+}
+.cmds {
+  margin-top: 56px;
+}
+
+/* Install line */
+.install {
+  margin-top: 32px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  border: 1px solid #242423;
+  border-radius: 10px;
+  padding: 10px 10px 10px 16px;
+}
+.install code {
+  font-family: var(--mono);
+  font-size: 13px;
+  color: var(--fg);
+  overflow-x: auto;
+  white-space: nowrap;
+}
+.install .p,
+.prompt .p {
+  color: var(--dim);
+}
+.copy {
+  flex: none;
+  font: inherit;
+  font-size: 12px;
+  color: var(--mute);
+  background: #1c1c1b;
+  border: 0;
+  border-radius: 6px;
+  padding: 4px 10px;
+  cursor: pointer;
+  transition:
+    color 0.2s,
+    background-color 0.2s;
+}
+.copy:hover {
+  color: var(--fg);
+  background: #2a2a29;
+}
+
+/* Agent prompt */
+.agent {
+  margin-top: 72px;
+}
+.agent h2 {
+  font-size: 16px;
+  font-weight: 500;
+  margin-bottom: 8px;
+}
+.agent p {
+  color: var(--mute);
+  text-wrap: pretty;
+}
+.prompt {
+  position: relative;
+  margin-top: 20px;
+  border: 1px solid #242423;
+  border-radius: 12px;
+}
+.prompt pre {
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1.7;
+  color: var(--mute);
+  white-space: pre-wrap;
+  padding: 20px 22px;
+  max-height: 260px;
+  overflow-y: auto;
+}
+.prompt .copy {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+}
+.links span {
+  color: var(--dim);
+}

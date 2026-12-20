@@ -1,0 +1,89 @@
+--- a/src/inspection/view.rs
++++ b/src/inspection/view.rs
+@@ -72,6 +72,7 @@
+         handlers: Vec::new(),
+         handlers_truncated: false,
+         cache: None,
++        layout_context: None,
+         overrides: Vec::new(),
+         #[cfg(all(feature = "kit", feature = "devtools", not(target_family = "wasm")))]
+         window_finish: None,
+@@ -98,6 +99,7 @@
+     handlers_truncated: bool,
+     cache: Option<Rc<RefCell<BoundaryCache>>>,
+     overrides: Vec<super::StyleDeclaration>,
++    layout_context: Option<LayoutContext>,
+     #[cfg(all(feature = "kit", feature = "devtools", not(target_family = "wasm")))]
+     window_finish: Option<Rc<RefCell<window::Completion>>>,
+ }
+@@ -551,6 +553,7 @@
+                 self.original_text = text::replace(&mut self.inner, replacement);
+             }
+         }
++        self.layout_context = child_context.clone();
+         cx.global_mut::<LayoutHost>().0 = child_context;
+         let timer = self
+             .profile
+@@ -853,6 +856,12 @@
+             }
+         }
+ 
++        // Virtual lists request child layout during prepaint. Preserve the host
++        // and stable parent identity so those children reuse their inspection caches.
++        let previous_host = cx.global::<LayoutHost>().0.clone();
++        cx.global_mut::<LayoutHost>().0 = self.layout_context.clone().or(previous_host.clone());
++        let previous_layout = cx.global::<CapturingLayout>().0;
++        cx.global_mut::<CapturingLayout>().0 = cx.global::<ActiveCapture>().0.is_some();
+         let timer = self
+             .profile
+             .as_ref()
+@@ -860,6 +869,8 @@
+         let result = self
+             .inner
+             .prepaint(id, inspector_id, bounds, &mut state.0, window, cx);
++        cx.global_mut::<LayoutHost>().0 = previous_host;
++        cx.global_mut::<CapturingLayout>().0 = previous_layout;
+ 
+         if let Some(timer) = timer {
+             timer.finish();
+--- a/src/inspection/view/virtual_lists.rs
++++ b/src/inspection/view/virtual_lists.rs
+@@ -87,3 +87,38 @@
+             .any(|e| e.text.as_deref() == Some("After 0"))
+     );
+ }
++
++#[test]
++fn virtual_rows_reuse_the_same_boundary_cache_after_redraw() {
++    let mut cx = TestAppContext::single();
++    let store = Store::default();
++    store.attach();
++    let window = cx.add_window(|_, _| Host {
++        store: store.clone(),
++        list: ListState::new(100, ListAlignment::Top, px(0.)),
++        label: "Fixture".into(),
++    });
++    let draw = |cx: &mut TestAppContext| {
++        cx.run_until_parked();
++        cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
++            .unwrap();
++    };
++    draw(&mut cx);
++    let first = store.snapshot();
++    let row = first
++        .elements
++        .iter()
++        .find(|e| e.semantic_id.as_deref() == Some("row-0"))
++        .unwrap();
++    let stable = row.stable_id.as_ref().unwrap();
++    let cache = store.0.borrow().windows[&WindowId(1)].caches[stable].clone();
++    window.update(&mut cx, |_, _, cx| cx.notify()).unwrap();
++    draw(&mut cx);
++    assert!(
++        Rc::ptr_eq(
++            &cache,
++            &store.0.borrow().windows[&WindowId(1)].caches[stable]
++        ),
++        "virtual rows recreated their inspection caches"
++    );
++}

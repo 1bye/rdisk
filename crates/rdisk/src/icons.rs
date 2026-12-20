@@ -1,29 +1,19 @@
 //! Visible local icons are rasterized to one small bitmap at the platform boundary.
 
+use rake::gpui::Image;
+use std::{path::Path, sync::Arc};
+
 #[cfg(target_os = "macos")]
-pub(crate) fn apply(
-    view: &mut rdisk_ui::DiskView,
-    ids: &[String],
-    cx: &mut rake::gpui::Context<rdisk_ui::DiskView>,
-) {
+pub(crate) fn load(path: &Path) -> Option<Arc<Image>> {
     use objc2_app_kit::NSWorkspace;
     use objc2_foundation::NSString;
-    use rake::gpui::{Image, ImageFormat};
-    use std::sync::Arc;
+    use rake::gpui::ImageFormat;
 
     objc2::rc::autoreleasepool(|_| {
-        let workspace = NSWorkspace::sharedWorkspace();
-        for id in ids {
-            let Some(path) = view.icon_path(id) else {
-                continue;
-            };
-            let image = path.to_str().and_then(|path| {
-                let native = workspace.iconForFile(&NSString::from_str(path));
-                small_png(&native).map(|bytes| Arc::new(Image::from_bytes(ImageFormat::Png, bytes)))
-            });
-            view.set_icon(id.clone(), image, cx);
-        }
-    });
+        let path = NSString::from_str(path.to_str()?);
+        let native = NSWorkspace::sharedWorkspace().iconForFile(&path);
+        small_png(&native).map(|bytes| Arc::new(Image::from_bytes(ImageFormat::Png, bytes)))
+    })
 }
 
 #[cfg(target_os = "macos")]
@@ -65,32 +55,27 @@ fn small_png(image: &objc2_app_kit::NSImage) -> Option<Vec<u8>> {
 }
 
 #[cfg(not(target_os = "macos"))]
-pub(crate) fn apply(
-    view: &mut rdisk_ui::DiskView,
-    ids: &[String],
-    cx: &mut rake::gpui::Context<rdisk_ui::DiskView>,
-) {
-    for id in ids {
-        view.set_icon(id.clone(), None, cx);
-    }
+pub(crate) fn load(_: &Path) -> Option<Arc<Image>> {
+    None
 }
 
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
     #[test]
     fn native_folder_icon_is_a_single_small_png() {
-        use objc2_app_kit::{NSBitmapImageRep, NSWorkspace};
-        use objc2_foundation::{NSData, NSString};
+        use objc2_app_kit::NSBitmapImageRep;
+        use objc2_foundation::NSData;
         let fixture = tempfile::tempdir().expect("fixture folder");
+        let icon = std::thread::spawn(move || super::load(fixture.path()))
+            .join()
+            .expect("icon worker")
+            .expect("rasterized PNG");
+        let png = &icon.bytes;
         objc2::rc::autoreleasepool(|_| {
-            let image = NSWorkspace::sharedWorkspace().iconForFile(&NSString::from_str(
-                fixture.path().to_str().expect("fixture path"),
-            ));
-            let png = super::small_png(&image).expect("rasterized PNG");
             assert!(png.len() < 32 * 1024, "icon encoded to {} bytes", png.len());
             assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
             let bitmap =
-                NSBitmapImageRep::imageRepWithData(&NSData::with_bytes(&png)).expect("decode PNG");
+                NSBitmapImageRep::imageRepWithData(&NSData::with_bytes(png)).expect("decode PNG");
             assert_eq!(bitmap.pixelsWide(), 44);
             assert_eq!(bitmap.pixelsHigh(), 44);
         });
